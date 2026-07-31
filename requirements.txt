@@ -1,1 +1,2 @@
 python-telegram-bot[job-queue]==22.2
+psycopg[binary,pool]
