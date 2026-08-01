@@ -1,4 +1,5 @@
-﻿import datetime
+# -*- coding: utf-8 -*-
+import datetime
 import asyncio
 import html
 import importlib
@@ -45,7 +46,7 @@ def admin_username_html():
 
 
 def echapper_html_texte(texte):
-    """Ã‰chappe les caractÃ¨res HTML spÃ©ciaux pour une utilisation sÃ»re en ParseMode.HTML"""
+    """Échappe les caractères HTML spéciaux pour une utilisation sûre en ParseMode.HTML"""
     return html.escape(str(texte), quote=True)
 
 
@@ -58,6 +59,8 @@ storage_lock = threading.RLock()
 storage_cache = {}
 db_pool = None
 db_initialized = False
+db_disabled = False
+db_warning_logged = False
 Jsonb = None
 analyses_lock = threading.Lock()
 analyses_en_cours = set()
@@ -90,67 +93,126 @@ def lire_json_migration(path, default):
         return copie_defaut(default)
 
 
+def lire_json_fichier(path, default):
+    with storage_lock:
+        if path in storage_cache:
+            return storage_cache[path]
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            valeur = copie_defaut(default)
+            storage_cache[path] = valeur
+            return valeur
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                valeur = json.load(f)
+                storage_cache[path] = valeur
+                return valeur
+        except (JSONDecodeError, OSError) as exc:
+            logger.exception("Impossible de lire %s. Valeur par défaut utilisée.", path, exc_info=exc)
+            valeur = copie_defaut(default)
+            storage_cache[path] = valeur
+            return valeur
+
+
+def ecrire_json_fichier(path, data):
+    dossier = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(dossier, exist_ok=True)
+    tmp_path = os.path.join(dossier, f".{os.path.basename(path)}.{os.getpid()}.tmp")
+    with storage_lock:
+        storage_cache[path] = data
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+
+
+def avertir_stockage_json(message):
+    global db_warning_logged
+    if not db_warning_logged:
+        logger.warning("%s Utilisation du stockage JSON.", message)
+        db_warning_logged = True
+
+
 def get_db_pool():
-    global db_pool, Jsonb
+    global db_pool, db_disabled, Jsonb
+    if db_disabled:
+        return None
     if db_pool is None:
         database_url = os.getenv("DATABASE_URL")
         if not database_url:
-            raise RuntimeError("DATABASE_URL est obligatoire pour utiliser le stockage PostgreSQL.")
-        PsycopgConnectionPool = importlib.import_module("psycopg_pool").ConnectionPool
-        PsycopgJsonb = importlib.import_module("psycopg.types.json").Jsonb
-        Jsonb = PsycopgJsonb
-        db_pool = PsycopgConnectionPool(database_url, min_size=1, max_size=int(os.getenv("DB_POOL_MAX_SIZE", "5")))
+            avertir_stockage_json("DATABASE_URL absente.")
+            db_disabled = True
+            return None
+        try:
+            PsycopgConnectionPool = importlib.import_module("psycopg_pool").ConnectionPool
+            PsycopgJsonb = importlib.import_module("psycopg.types.json").Jsonb
+            Jsonb = PsycopgJsonb
+            db_pool = PsycopgConnectionPool(database_url, min_size=1, max_size=int(os.getenv("DB_POOL_MAX_SIZE", "5")))
+        except Exception as exc:
+            logger.warning("PostgreSQL indisponible (%s). Utilisation du stockage JSON.", exc)
+            db_disabled = True
+            return None
     return db_pool
 
 
 def initialiser_base_de_donnees():
-    global db_initialized
+    global db_initialized, db_disabled
     if db_initialized:
-        return
+        return not db_disabled
 
     with storage_lock:
         if db_initialized:
-            return
+            return not db_disabled
 
         pool = get_db_pool()
-        with pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS users (
-                        user_key TEXT PRIMARY KEY,
-                        telegram_id BIGINT,
-                        username TEXT,
-                        code_client TEXT,
-                        data JSONB NOT NULL DEFAULT '{}'::jsonb,
-                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        if pool is None:
+            db_initialized = True
+            return False
+        try:
+            with pool.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS users (
+                            user_key TEXT PRIMARY KEY,
+                            telegram_id BIGINT,
+                            username TEXT,
+                            code_client TEXT,
+                            data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """
                     )
-                    """
-                )
-                cur.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS statistiques (
-                        key TEXT PRIMARY KEY,
-                        data JSONB NOT NULL DEFAULT '{}'::jsonb,
-                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS statistiques (
+                            key TEXT PRIMARY KEY,
+                            data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """
                     )
-                    """
-                )
-                cur.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS administrateurs (
-                        key TEXT PRIMARY KEY,
-                        data JSONB NOT NULL DEFAULT '{}'::jsonb,
-                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS administrateurs (
+                            key TEXT PRIMARY KEY,
+                            data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """
                     )
-                    """
-                )
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_users_telegram_id ON users (telegram_id)")
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_users_code_client ON users (code_client)")
-            conn.commit()
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_users_telegram_id ON users (telegram_id)")
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_users_code_client ON users (code_client)")
+                conn.commit()
 
-        migrer_json_vers_postgres_si_vide()
+            migrer_json_vers_postgres_si_vide()
+        except Exception as exc:
+            logger.warning("Connexion PostgreSQL impossible (%s). Utilisation du stockage JSON.", exc)
+            db_disabled = True
+            db_initialized = True
+            return False
         db_initialized = True
+        return True
 
 
 def migrer_json_vers_postgres_si_vide():
@@ -268,7 +330,8 @@ def sauvegarder_users_postgres(cur, data, supprimer_absents=True):
 
 
 def lire_json(path, default):
-    initialiser_base_de_donnees()
+    if not initialiser_base_de_donnees():
+        return lire_json_fichier(path, default)
     with storage_lock:
         if path in storage_cache:
             return storage_cache[path]
@@ -301,7 +364,9 @@ def lire_json(path, default):
 
 
 def ecrire_json(path, data):
-    initialiser_base_de_donnees()
+    if not initialiser_base_de_donnees():
+        ecrire_json_fichier(path, data)
+        return
     with storage_lock:
         storage_cache[path] = data
         pool = get_db_pool()
@@ -789,9 +854,9 @@ def formater_heure_signal(dt):
 
 def niveau_depuis_coefficient(coefficient):
     if coefficient >= 9:
-        return "TrÃ¨s Ã©levÃ©"
+        return "Très élevé"
     if coefficient >= 8:
-        return "Ã‰levÃ©"
+        return "Élevé"
     return "Premium"
 
 
@@ -799,51 +864,51 @@ def texte_compteur_compte(user):
     limite = texte_limite_journaliere(user)
     if abonnement_actif(user):
         return (
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n"
-            "ðŸ‘‘ <b>Compte Premium</b>\n\n"
-            "ðŸŽŸ Signaux restants\n"
-            "â™¾ï¸ IllimitÃ©\n\n"
+            "━━━━━━━━━━━━━━\n"
+            "👑 <b>Compte Premium</b>\n\n"
+            "🎟 Signaux restants\n"
+            "♾️ Illimité\n\n"
             f"{limite}\n"
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”"
+            "━━━━━━━━━━━━━━"
         )
 
     restants = normaliser_signaux_restants(user)
     if user.get("vip"):
         return (
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n"
-            "ðŸ‘‘ <b>Compte Premium</b>\n\n"
-            "ðŸŽŸ Signaux restants\n"
+            "━━━━━━━━━━━━━━\n"
+            "👑 <b>Compte Premium</b>\n\n"
+            "🎟 Signaux restants\n"
             f"<b>{restants}</b>\n\n"
             f"{limite}\n"
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”"
+            "━━━━━━━━━━━━━━"
         )
 
     if restants > 0:
         return (
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n"
-            "ðŸ†“ <b>Compte gratuit</b>\n\n"
-            "ðŸŽŸ Signaux restants\n"
+            "━━━━━━━━━━━━━━\n"
+            "🆓 <b>Compte gratuit</b>\n\n"
+            "🎟 Signaux restants\n"
             f"<b>{restants}</b>\n"
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”"
+            "━━━━━━━━━━━━━━"
         )
 
     return (
-        "âŒ Vous avez Ã©puisÃ© vos signaux gratuits.\n\n"
-        "ðŸ’Ž Contactez l'administrateur pour recharger votre compte."
+        "❌ Vous avez épuisé vos signaux gratuits.\n\n"
+        "💎 Contactez l'administrateur pour recharger votre compte."
     )
 
 
 def texte_expiration(user):
     if normaliser_signaux_gratuits(user) <= 0:
         return (
-            "âŒ Votre abonnement VIP a expirÃ©.\n\n"
-            "Vous avez Ã©puisÃ© vos signaux gratuits.\n\n"
-            "ðŸ’Ž Contactez l'administrateur."
+            "❌ Votre abonnement VIP a expiré.\n\n"
+            "Vous avez épuisé vos signaux gratuits.\n\n"
+            "💎 Contactez l'administrateur."
         )
 
     return (
-        "âŒ Votre abonnement VIP a expirÃ©.\n\n"
-        f"âš¡ Il vous reste <b>{normaliser_signaux_gratuits(user)}</b> signaux gratuits."
+        "❌ Votre abonnement VIP a expiré.\n\n"
+        f"⚡ Il vous reste <b>{normaliser_signaux_gratuits(user)}</b> signaux gratuits."
     )
 
 
@@ -893,22 +958,22 @@ def opportunite_marche_disponible(user):
 
 def barre_progression(pourcentage):
     blocs = max(0, min(10, round(pourcentage / 10)))
-    return f"{'â–ˆ' * blocs}{'â–‘' * (10 - blocs)} {pourcentage}%"
+    return f"{'█' * blocs}{'░' * (10 - blocs)} {pourcentage}%"
 
 
 def texte_analyse(etape, pourcentage):
     titres = [
-        "ðŸ” Connexion...",
-        "ðŸ“Š Analyse...",
-        "ðŸ§  VÃ©rification...",
-        "âš™ï¸ Validation...",
-        "âœ… Analyse terminÃ©e.",
+        "🔍 Connexion...",
+        "📊 Analyse...",
+        "🧠 Vérification...",
+        "⚙️ Validation...",
+        "✅ Analyse terminée.",
     ]
-    points = "â—" * (etape + 1) + "â—‹" * (4 - etape)
+    points = "●" * (etape + 1) + "○" * (4 - etape)
     return (
-        "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n"
-        "ðŸŽ° <b>ANALYSE LUCKY JET</b>\n"
-        "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🎰 <b>ANALYSE LUCKY JET</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
         f"{titres[etape]}\n\n"
         f"<code>{points}</code>\n\n"
         f"<code>{barre_progression(pourcentage)}</code>"
@@ -937,7 +1002,7 @@ async def lancer_animation_analyse(query, user_id):
                 parse_mode=ParseMode.HTML,
             )
         except TelegramError:
-            logger.info("Impossible de mettre Ã  jour l'animation d'analyse.")
+            logger.info("Impossible de mettre à jour l'animation d'analyse.")
 
     return message
 
@@ -958,9 +1023,9 @@ def generer_signal(user=None):
     heure_hour = heure_date.hour
 
     if 16 <= heure_hour < 17:
-        return "â³ <b>Analyse en cours...</b>\n\nVeuillez rÃ©essayer dans une heure.", False
+        return "⏳ <b>Analyse en cours...</b>\n\nVeuillez réessayer dans une heure.", False
     if 13 <= heure_minute < 14:
-        return "ðŸ”„ <b>Intervalle de jeu dÃ©tectÃ©.</b>\nVeuillez rÃ©essayer dans une heure.", False
+        return "🔄 <b>Intervalle de jeu détecté.</b>\nVeuillez réessayer dans une heure.", False
 
     deja_vus = derniers_multiplicateurs(user or {})
     coefficient_number = round(random.uniform(7.00, 10.00), 2)
@@ -975,42 +1040,42 @@ def generer_signal(user=None):
     niveau = niveau_depuis_coefficient(coefficient_number)
 
     message = (
-        "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n"
-        "ðŸš€ <b>LUCKY JET SIGNAL</b>\n"
-        "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n\n"
-        "ðŸŽ¯ <b>Multiplicateur</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🚀 <b>LUCKY JET SIGNAL</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        "🎯 <b>Multiplicateur</b>\n"
         f"<code>{coefficient_number}x</code>\n\n"
-        "ðŸ›¡ <b>Assurance</b>\n"
+        "🛡 <b>Assurance</b>\n"
         f"<code>{half_number}x</code>\n\n"
-        "ðŸ“Š <b>Niveau</b>\n"
+        "📊 <b>Niveau</b>\n"
         f"<code>{niveau}</code>\n\n"
-        "âœ… <b>Indice fiable</b>\n"
+        "✅ <b>Indice fiable</b>\n"
         f"<code>{reliability:.2f}x</code>\n\n"
-        "ðŸ•’ <b>Heure</b>\n"
+        "🕒 <b>Heure</b>\n"
         f"<code>{formater_heure_signal(heure_date)}</code>\n\n"
-        "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n"
-        "âœ… <b>Analyse terminÃ©e</b>\n"
-        "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "✅ <b>Analyse terminée</b>\n"
+        "━━━━━━━━━━━━━━━━━━"
     )
     return message, True
 
 
-# ===== MENUS RESTRUCTURÃ‰S =====
+# ===== MENUS RESTRUCTURÉS =====
 
 def bouton_signal(restants=None, vip=False, illimite=False):
     """Menu principal - 3 boutons seulement (compact et professionnel)"""
     if illimite:
-        label = "ðŸŽ° Obtenir un signal (âˆž)"
+        label = "🎰 Obtenir un signal (∞)"
     elif restants is not None:
-        label = f"ðŸŽ° Obtenir un signal ({restants})"
+        label = f"🎰 Obtenir un signal ({restants})"
     else:
-        label = "ðŸŽ° Obtenir un signal"
+        label = "🎰 Obtenir un signal"
 
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton(label, callback_data="signal")],
-            [InlineKeyboardButton("ðŸ‘‘ Mon compte", callback_data="compte_menu")],
-            [InlineKeyboardButton("ðŸ’Ž VIP & Support", callback_data="vip_menu")],
+            [InlineKeyboardButton("👑 Mon compte", callback_data="compte_menu")],
+            [InlineKeyboardButton("💎 VIP & Support", callback_data="vip_menu")],
         ]
     )
 
@@ -1019,10 +1084,10 @@ def bouton_compte():
     """Sous-menu : Mon compte (3 options + retour)"""
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("ðŸ“Š Mes signaux", callback_data="historique")],
-            [InlineKeyboardButton("ðŸ“… Mon abonnement", callback_data="abonnement")],
-            [InlineKeyboardButton("â„¹ï¸ Mon code", callback_data="code")],
-            [InlineKeyboardButton("â¬…ï¸ Retour", callback_data="retour")],
+            [InlineKeyboardButton("📊 Mes signaux", callback_data="historique")],
+            [InlineKeyboardButton("📅 Mon abonnement", callback_data="abonnement")],
+            [InlineKeyboardButton("ℹ️ Mon code", callback_data="code")],
+            [InlineKeyboardButton("⬅️ Retour", callback_data="retour")],
         ]
     )
 
@@ -1031,9 +1096,9 @@ def bouton_vip_menu():
     """Sous-menu : VIP & Support (2 options + retour)"""
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("ðŸ›’ Acheter un pack", callback_data="vip")],
-            [InlineKeyboardButton("ðŸ“ž Support", callback_data="support")],
-            [InlineKeyboardButton("â¬…ï¸ Retour", callback_data="retour")],
+            [InlineKeyboardButton("🛒 Acheter un pack", callback_data="vip")],
+            [InlineKeyboardButton("📞 Support", callback_data="support")],
+            [InlineKeyboardButton("⬅️ Retour", callback_data="retour")],
         ]
     )
 
@@ -1042,10 +1107,10 @@ def bouton_vip():
     """Fallback : Quand l'utilisateur n'a pas de signaux"""
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("ðŸ’Ž Acheter un pack", callback_data="vip")],
-            [InlineKeyboardButton("ðŸ“ž Support", callback_data="support")],
-            [InlineKeyboardButton("â„¹ï¸ Mon code", callback_data="code")],
-            [InlineKeyboardButton("â¬…ï¸ Retour", callback_data="retour")],
+            [InlineKeyboardButton("💎 Acheter un pack", callback_data="vip")],
+            [InlineKeyboardButton("📞 Support", callback_data="support")],
+            [InlineKeyboardButton("ℹ️ Mon code", callback_data="code")],
+            [InlineKeyboardButton("⬅️ Retour", callback_data="retour")],
         ]
     )
 
@@ -1054,8 +1119,8 @@ def bouton_vip_pack():
     """Menu des packs VIP avec retour vers VIP & Support."""
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("ðŸ“ž Support", callback_data="support")],
-            [InlineKeyboardButton("â¬…ï¸ Retour", callback_data="vip_menu")],
+            [InlineKeyboardButton("📞 Support", callback_data="support")],
+            [InlineKeyboardButton("⬅️ Retour", callback_data="vip_menu")],
         ]
     )
 
@@ -1064,13 +1129,13 @@ def bouton_vip_pack():
 
 async def remplacer_message(query, texte, markup=None):
     """
-    Supprime le message actuel et envoie un nouveau message Ã  sa place.
-    Rend le bot trÃ¨s professionnel sans clutter.
+    Supprime le message actuel et envoie un nouveau message à sa place.
+    Rend le bot très professionnel sans clutter.
     """
     try:
         await query.message.delete()
     except TelegramError:
-        logger.info("Impossible de supprimer le message prÃ©cÃ©dent.")
+        logger.info("Impossible de supprimer le message précédent.")
     
     return await query.message.chat.send_message(
         text=texte,
@@ -1107,18 +1172,18 @@ def handler_securise(func):
             logger.exception("Erreur dans %s", func.__name__, exc_info=exc)
             try:
                 if update.callback_query:
-                    await update.callback_query.answer("Une erreur est survenue. RÃ©essaie dans quelques secondes.", show_alert=False)
+                    await update.callback_query.answer("Une erreur est survenue. Réessaie dans quelques secondes.", show_alert=False)
                 elif update.effective_message:
-                    await update.effective_message.reply_text("âš ï¸ Une erreur est survenue. RÃ©essaie dans quelques secondes.")
+                    await update.effective_message.reply_text("⚠️ Une erreur est survenue. Réessaie dans quelques secondes.")
             except TelegramError:
-                logger.exception("Impossible d'envoyer le message d'erreur Ã  l'utilisateur.")
+                logger.exception("Impossible d'envoyer le message d'erreur à l'utilisateur.")
             return None
 
     return wrapper
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    logger.exception("Erreur Telegram non interceptÃ©e.", exc_info=context.error)
+    logger.exception("Erreur Telegram non interceptée.", exc_info=context.error)
 
 
 def est_admin(update: Update):
@@ -1128,7 +1193,7 @@ def est_admin(update: Update):
 
 async def refuser_non_admin(update: Update):
     if update.effective_message:
-        await update.effective_message.reply_text("âŒ Commande rÃ©servÃ©e Ã  l'administrateur.", parse_mode=ParseMode.HTML)
+        await update.effective_message.reply_text("❌ Commande réservée à l'administrateur.", parse_mode=ParseMode.HTML)
 
 
 async def envoyer_message_acces(update: Update, texte):
@@ -1151,7 +1216,7 @@ async def notifier_tentative_connexion(context: ContextTypes.DEFAULT_TYPE, code,
         await context.bot.send_message(
             chat_id=admin_id,
             text=(
-                "Ã°Å¸Å¡Â¨ <b>Tentative de connexion dÃƒÂ©tectÃƒÂ©e</b>\n\n"
+                "🚨 <b>Tentative de connexion détectée</b>\n\n"
                 f"<b>Code :</b>\n<code>{echapper_html_texte(code)}</code>\n\n"
                 f"<b>Ancien Telegram ID :</b>\n<code>{echapper_html_texte(ancien_telegram_id)}</code>\n\n"
                 f"<b>Nouveau Telegram ID :</b>\n<code>{echapper_html_texte(nouveau_telegram_id)}</code>\n\n"
@@ -1181,8 +1246,8 @@ async def controler_acces_client(update: Update, context: ContextTypes.DEFAULT_T
         code = user.get("code", code_start or "?")
         await envoyer_message_acces(
             update,
-            "Ã¢ÂÅ’ Ce compte est dÃƒÂ©jÃƒÂ  associÃƒÂ© ÃƒÂ  un autre compte Telegram.\n\n"
-            "Si vous avez changÃƒÂ© de tÃƒÂ©lÃƒÂ©phone ou crÃƒÂ©ÃƒÂ© un nouveau compte Telegram, contactez l'administrateur.",
+            "❌ Ce compte est déjà associé à un autre compte Telegram.\n\n"
+            "Si vous avez changé de téléphone ou créé un nouveau compte Telegram, contactez l'administrateur.",
         )
         await notifier_tentative_connexion(context, code, ancien_telegram_id, user_id)
         return False
@@ -1190,7 +1255,7 @@ async def controler_acces_client(update: Update, context: ContextTypes.DEFAULT_T
     if statut == "banned" or user.get("banned", False):
         await envoyer_message_acces(
             update,
-            "Ã°Å¸Å¡Â« Votre accÃƒÂ¨s a ÃƒÂ©tÃƒÂ© suspendu.\n\nVeuillez contacter l'administrateur.",
+            "🚫 Votre accès a été suspendu.\n\nVeuillez contacter l'administrateur.",
         )
         return False
 
@@ -1214,32 +1279,32 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     illimite = abonnement_actif(user)
 
     if expire:
-        texte = f"{texte_expiration(user)}\n\nðŸ”‘ Code client : <code>{echapper_html_texte(code)}</code>"
+        texte = f"{texte_expiration(user)}\n\n🔑 Code client : <code>{echapper_html_texte(code)}</code>"
         markup = bouton_vip() if restants <= 0 else bouton_signal(restants=restants)
     elif illimite:
         vip_debut = user.get("vip_debut")
         vip_fin = user.get("vip_fin")
         jours_restants = jours_restants_jusqua(vip_fin)
         texte = (
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n"
-            "ðŸ‘‘ <b>ESPACE VIP PREMIUM</b>\n"
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n\n"
-            f"ðŸ”‘ Code client : <code>{echapper_html_texte(code)}</code>\n\n"
-            f"ðŸ“… DÃ©but : <b>{echapper_html_texte(formater_date(vip_debut))}</b>\n"
-            f"ðŸ“† Expire le : <b>{echapper_html_texte(formater_date(vip_fin))}</b>\n"
-            f"â³ Jours restants : <b>{jours_restants} jour{'s' if jours_restants > 1 else ''}</b>\n\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "👑 <b>ESPACE VIP PREMIUM</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            f"🔑 Code client : <code>{echapper_html_texte(code)}</code>\n\n"
+            f"📅 Début : <b>{echapper_html_texte(formater_date(vip_debut))}</b>\n"
+            f"📆 Expire le : <b>{echapper_html_texte(formater_date(vip_fin))}</b>\n"
+            f"⏳ Jours restants : <b>{jours_restants} jour{'s' if jours_restants > 1 else ''}</b>\n\n"
             f"{texte_compteur_compte(user)}\n\n"
-            "ðŸŽ° Lance une analyse pour obtenir le prochain signal."
+            "🎰 Lance une analyse pour obtenir le prochain signal."
         )
         markup = bouton_signal(vip=vip, illimite=True)
     else:
         texte = (
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n"
-            "ðŸŽ° <b>LUCKY JET PREMIUM</b>\n"
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n\n"
-            f"ðŸ”‘ Code client : <code>{echapper_html_texte(code)}</code>\n\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "🎰 <b>LUCKY JET PREMIUM</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            f"🔑 Code client : <code>{echapper_html_texte(code)}</code>\n\n"
             f"{texte_compteur_compte(user)}\n\n"
-            "ðŸŽ¯ Appuie sur le bouton pour lancer une analyse."
+            "🎯 Appuie sur le bouton pour lancer une analyse."
         )
         markup = bouton_signal(restants=restants, vip=vip) if restants > 0 else bouton_vip()
 
@@ -1259,7 +1324,7 @@ async def clean(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.delete_message(chat_id=update.effective_chat.id, message_id=mid)
             supprime += 1
         except TelegramError:
-            logger.info("Message dÃ©jÃ  supprimÃ© ou inaccessible: %s", mid)
+            logger.info("Message déjà supprimé ou inaccessible: %s", mid)
 
     data[uid]["messages"] = []
     sauvegarder_users(data)
@@ -1272,7 +1337,7 @@ async def clean(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if supprime > 0:
         msg = await context.bot.send_message(
             chat_id=update.effective_chat.id,
-            text=f"ðŸ§¹ {supprime} message{'s' if supprime > 1 else ''} supprimÃ©{'s' if supprime > 1 else ''} !",
+            text=f"🧹 {supprime} message{'s' if supprime > 1 else ''} supprimé{'s' if supprime > 1 else ''} !",
             parse_mode=ParseMode.HTML,
         )
         sauvegarder_message_id(user_id, msg.message_id)
@@ -1283,7 +1348,7 @@ async def mon_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     data, uid = get_ou_creer_user(user_id)
     await update.message.reply_text(
-        f"ðŸ”‘ Ton code client est : <code>{echapper_html_texte(data[uid]['code'])}</code>\n\nDonne ce code Ã  l'admin pour recharger tes signaux.",
+        f"🔑 Ton code client est : <code>{echapper_html_texte(data[uid]['code'])}</code>\n\nDonne ce code à l'admin pour recharger tes signaux.",
         parse_mode=ParseMode.HTML,
     )
 
@@ -1437,21 +1502,21 @@ async def recharger(update: Update, context: ContextTypes.DEFAULT_TYPE):
     code_cible = context.args[0].upper()
     nombre = int(context.args[1])
     if nombre <= 0 or nombre > 100000:
-        await update.message.reply_text("âŒ Nombre de signaux invalide.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text("❌ Nombre de signaux invalide.", parse_mode=ParseMode.HTML)
         return
 
     data = migrer_si_besoin(charger_users())
     uid_cible = trouver_uid_par_code(data, code_cible)
 
     if uid_cible is None:
-        await update.message.reply_text(f"âŒ Aucun client trouvÃ© avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(f"❌ Aucun client trouvé avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
         return
 
     user_cible = data[uid_cible]
     if appliquer_expiration_si_necessaire(user_cible):
         sauvegarder_users(data)
         await update.message.reply_text(
-            "âš ï¸ L'abonnement de ce client Ã©tait expirÃ© et vient d'Ãªtre retirÃ© automatiquement.\n\n"
+            "⚠️ L'abonnement de ce client était expiré et vient d'être retiré automatiquement.\n\n"
             "Activez d'abord le VIP classique avec :\n\n"
             "<code>/vip CODE</code>",
             parse_mode=ParseMode.HTML,
@@ -1460,7 +1525,7 @@ async def recharger(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not user_cible.get("vip", False):
         await update.message.reply_text(
-            "âŒ Ce client n'est pas VIP.\n\n"
+            "❌ Ce client n'est pas VIP.\n\n"
             "Activez d'abord le VIP avec :\n\n"
             "<code>/vip CODE</code>",
             parse_mode=ParseMode.HTML,
@@ -1469,8 +1534,8 @@ async def recharger(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if abonnement_actif(user_cible):
         await update.message.reply_text(
-            "â„¹ï¸ Ce client possÃ¨de dÃ©jÃ  un abonnement VIP illimitÃ© actif.\n\n"
-            "La commande /recharge est rÃ©servÃ©e aux packs VIP classiques.",
+            "ℹ️ Ce client possède déjà un abonnement VIP illimité actif.\n\n"
+            "La commande /recharge est réservée aux packs VIP classiques.",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -1491,8 +1556,8 @@ async def recharger(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sauvegarder_users(data)
 
     await update.message.reply_text(
-        f"âœ… Client <code>{echapper_html_texte(code_cible)}</code> rechargÃ© avec <b>{nombre}</b> signal{'s' if nombre > 1 else ''} VIP.\n"
-        f"ðŸ‘‘ Il lui reste maintenant <b>{nombre}</b> signaux VIP.",
+        f"✅ Client <code>{echapper_html_texte(code_cible)}</code> rechargé avec <b>{nombre}</b> signal{'s' if nombre > 1 else ''} VIP.\n"
+        f"👑 Il lui reste maintenant <b>{nombre}</b> signaux VIP.",
         parse_mode=ParseMode.HTML,
     )
 
@@ -1500,9 +1565,9 @@ async def recharger(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(
             chat_id=int(uid_cible),
             text=(
-                "ðŸŽ‰ Bonne nouvelle !\n\n"
-                "Tes signaux VIP ont Ã©tÃ© rechargÃ©s par l'administrateur.\n"
-                f"ðŸ‘‘ Il vous reste <b>{nombre}</b> signaux VIP.\n\n"
+                "🎉 Bonne nouvelle !\n\n"
+                "Tes signaux VIP ont été rechargés par l'administrateur.\n"
+                f"👑 Il vous reste <b>{nombre}</b> signaux VIP.\n\n"
                 "Appuie sur /start pour continuer."
             ),
             parse_mode=ParseMode.HTML,
@@ -1520,10 +1585,10 @@ async def clients(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sauvegarder_admin_id(update.effective_user.id)
     data = migrer_si_besoin(charger_users())
     if not data:
-        await update.message.reply_text("Aucun client enregistrÃ©.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text("Aucun client enregistré.", parse_mode=ParseMode.HTML)
         return
 
-    lignes = ["ðŸ‘¥ <b>Liste des clients :</b>\n"]
+    lignes = ["👥 <b>Liste des clients :</b>\n"]
     for user in data.values():
         if not isinstance(user, dict):
             continue
@@ -1536,18 +1601,18 @@ async def clients(update: Update, context: ContextTypes.DEFAULT_TYPE):
             jours_restants = jours_restants_jusqua(vip_fin)
             limite = texte_limite_journaliere(user).replace("\n", " : ")
             ligne = (
-                f"ðŸ’Ž <code>{echapper_html_texte(code)}</code> â€” Abonnement VIP illimitÃ©\n"
-                f"   ðŸ’³ DÃ©but : {echapper_html_texte(formater_date(vip_debut))}\n"
-                f"   ðŸ“† Expire le : {echapper_html_texte(formater_date(vip_fin))} ({jours_restants}j restants)\n"
+                f"💎 <code>{echapper_html_texte(code)}</code> — Abonnement VIP illimité\n"
+                f"   💳 Début : {echapper_html_texte(formater_date(vip_debut))}\n"
+                f"   📆 Expire le : {echapper_html_texte(formater_date(vip_fin))} ({jours_restants}j restants)\n"
                 f"   {limite}"
             )
         elif user.get("vip"):
             restants = normaliser_signaux_vip(user)
             limite = texte_limite_journaliere(user).replace("\n", " : ")
-            ligne = f"ðŸ‘‘ <code>{echapper_html_texte(code)}</code> â€” VIP classique â€” {restants} signal{'s' if restants > 1 else ''} VIP â€” {limite}"
+            ligne = f"👑 <code>{echapper_html_texte(code)}</code> — VIP classique — {restants} signal{'s' if restants > 1 else ''} VIP — {limite}"
         else:
             restants = normaliser_signaux_gratuits(user)
-            ligne = f"ðŸ†“ <code>{echapper_html_texte(code)}</code> â€” Gratuit â€” {restants} signal{'s' if restants > 1 else ''} gratuit{'s' if restants > 1 else ''}"
+            ligne = f"🆓 <code>{echapper_html_texte(code)}</code> — Gratuit — {restants} signal{'s' if restants > 1 else ''} gratuit{'s' if restants > 1 else ''}"
         lignes.append(ligne)
 
     await update.message.reply_text("\n".join(lignes), parse_mode=ParseMode.HTML)
@@ -1569,7 +1634,7 @@ async def activer_vip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid_cible = trouver_uid_par_code(data, code_cible)
 
     if uid_cible is None:
-        await update.message.reply_text(f"âŒ Aucun client trouvÃ© avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(f"❌ Aucun client trouvé avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
         return
 
     user_cible = data[uid_cible]
@@ -1582,7 +1647,7 @@ async def activer_vip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_cible.pop("vip_fin", None)
     sauvegarder_users(data)
     await update.message.reply_text(
-        f"âœ… Client <code>{echapper_html_texte(code_cible)}</code> est maintenant VIP classique ðŸ‘‘\nLe client peut maintenant recevoir des recharges de signaux.",
+        f"✅ Client <code>{echapper_html_texte(code_cible)}</code> est maintenant VIP classique 👑\nLe client peut maintenant recevoir des recharges de signaux.",
         parse_mode=ParseMode.HTML,
     )
 
@@ -1590,9 +1655,9 @@ async def activer_vip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(
             chat_id=int(uid_cible),
             text=(
-                "ðŸŽ‰ FÃ©licitations !\n\n"
-                "ðŸ‘‘ Votre compte VIP est maintenant activÃ©.\n"
-                "L'administrateur peut maintenant recharger votre compte selon le pack achetÃ©.\n\n"
+                "🎉 Félicitations !\n\n"
+                "👑 Votre compte VIP est maintenant activé.\n"
+                "L'administrateur peut maintenant recharger votre compte selon le pack acheté.\n\n"
                 "Tapez /start pour continuer."
             ),
             parse_mode=ParseMode.HTML,
@@ -1617,7 +1682,7 @@ async def abonnement_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid_cible = trouver_uid_par_code(data, code_cible)
 
     if uid_cible is None:
-        await update.message.reply_text(f"âŒ Aucun client trouvÃ© avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(f"❌ Aucun client trouvé avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
         return
 
     context.user_data["daily_limit_pending"] = {
@@ -1640,10 +1705,10 @@ async def abonnement_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sauvegarder_users(data)
 
     await update.message.reply_text(
-        f"âœ… Abonnement mensuel activÃ© pour <code>{echapper_html_texte(code_cible)}</code> ðŸ‘‘\n\n"
-        "â™¾ï¸ Signaux illimitÃ©s activÃ©s immÃ©diatement.\n\n"
-        f"ðŸ“… DÃ©but : <b>{maintenant.strftime('%d/%m/%Y')}</b>\n"
-        f"ðŸ“† Fin : <b>{fin.strftime('%d/%m/%Y')}</b>",
+        f"✅ Abonnement mensuel activé pour <code>{echapper_html_texte(code_cible)}</code> 👑\n\n"
+        "♾️ Signaux illimités activés immédiatement.\n\n"
+        f"📅 Début : <b>{maintenant.strftime('%d/%m/%Y')}</b>\n"
+        f"📆 Fin : <b>{fin.strftime('%d/%m/%Y')}</b>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -1651,13 +1716,13 @@ async def abonnement_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(
             chat_id=int(uid_cible),
             text=(
-                "ðŸŽ‰ Ton abonnement <b>VIP</b> est activÃ© ! ðŸ‘‘\n\n"
-                "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n"
-                f"ðŸ“… DÃ©but : <b>{maintenant.strftime('%d/%m/%Y')}</b>\n"
-                f"ðŸ“† Expire le : <b>{fin.strftime('%d/%m/%Y')}</b>\n"
-                "â³ DurÃ©e : <b>30 jours</b>\n"
-                "â™¾ï¸ Signaux illimitÃ©s\n"
-                "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n\n"
+                "🎉 Ton abonnement <b>VIP</b> est activé ! 👑\n\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"📅 Début : <b>{maintenant.strftime('%d/%m/%Y')}</b>\n"
+                f"📆 Expire le : <b>{fin.strftime('%d/%m/%Y')}</b>\n"
+                "⏳ Durée : <b>30 jours</b>\n"
+                "♾️ Signaux illimités\n"
+                "━━━━━━━━━━━━━━━━━━\n\n"
                 "Tape /start pour voir ton abonnement."
             ),
             parse_mode=ParseMode.HTML,
@@ -1682,25 +1747,25 @@ async def desactiver_vip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
     uid_cible = trouver_uid_par_code(data, code_cible)
 
     if uid_cible is None:
-        await update.message.reply_text(f"âŒ Aucun client trouvÃ© avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(f"❌ Aucun client trouvé avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
         return
 
     gratuits = remettre_en_mode_gratuit(data[uid_cible])
     sauvegarder_users(data)
     statut = (
-        f"âš¡ Il reste <b>{gratuits}</b> signal{'s' if gratuits > 1 else ''} gratuit{'s' if gratuits > 1 else ''}."
+        f"⚡ Il reste <b>{gratuits}</b> signal{'s' if gratuits > 1 else ''} gratuit{'s' if gratuits > 1 else ''}."
         if gratuits > 0
-        else "âŒ Vous avez Ã©puisÃ© vos signaux gratuits.\n\nðŸ’Ž Contactez l'administrateur pour recharger votre compte."
+        else "❌ Vous avez épuisé vos signaux gratuits.\n\n💎 Contactez l'administrateur pour recharger votre compte."
     )
     await update.message.reply_text(
-        f"âœ… Statut VIP retirÃ© au client <code>{echapper_html_texte(code_cible)}</code>.\n\n{statut}",
+        f"✅ Statut VIP retiré au client <code>{echapper_html_texte(code_cible)}</code>.\n\n{statut}",
         parse_mode=ParseMode.HTML,
     )
 
     try:
         await context.bot.send_message(
             chat_id=int(uid_cible),
-            text=f"âš ï¸ Votre statut VIP a Ã©tÃ© retirÃ©.\n\n{statut}",
+            text=f"⚠️ Votre statut VIP a été retiré.\n\n{statut}",
             parse_mode=ParseMode.HTML,
         )
     except TelegramError:
@@ -1723,18 +1788,18 @@ async def desabonner_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid_cible = trouver_uid_par_code(data, code_cible)
 
     if uid_cible is None:
-        await update.message.reply_text(f"âŒ Aucun client trouvÃ© avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(f"❌ Aucun client trouvé avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
         return
 
     gratuits = remettre_en_mode_gratuit(data[uid_cible])
     sauvegarder_users(data)
     statut = (
-        f"âš¡ Il reste <b>{gratuits}</b> signal{'s' if gratuits > 1 else ''} gratuit{'s' if gratuits > 1 else ''}."
+        f"⚡ Il reste <b>{gratuits}</b> signal{'s' if gratuits > 1 else ''} gratuit{'s' if gratuits > 1 else ''}."
         if gratuits > 0
-        else "âŒ Vous avez Ã©puisÃ© vos signaux gratuits.\n\nðŸ’Ž Contactez l'administrateur."
+        else "❌ Vous avez épuisé vos signaux gratuits.\n\n💎 Contactez l'administrateur."
     )
     await update.message.reply_text(
-        f"âœ… Abonnement mensuel coupÃ© pour <code>{echapper_html_texte(code_cible)}</code>.\n\n{statut}",
+        f"✅ Abonnement mensuel coupé pour <code>{echapper_html_texte(code_cible)}</code>.\n\n{statut}",
         parse_mode=ParseMode.HTML,
     )
 
@@ -1742,7 +1807,7 @@ async def desabonner_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(
             chat_id=int(uid_cible),
             text=(
-                "âš ï¸ Ton abonnement mensuel VIP a Ã©tÃ© dÃ©sactivÃ©.\n\n"
+                "⚠️ Ton abonnement mensuel VIP a été désactivé.\n\n"
                 f"{statut}\n\n"
                 f"Pour renouveler, contacte l'admin : {admin_username_html()}"
             ),
@@ -1767,13 +1832,13 @@ async def resetdevice_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = migrer_si_besoin(charger_users())
     uid_cible = trouver_uid_par_code(data, code_cible)
     if uid_cible is None:
-        await update.message.reply_text(f"Ã¢ÂÅ’ Aucun client trouvÃƒÂ© avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(f"❌ Aucun client trouvé avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
         return
 
     data[uid_cible].pop("telegram_id", None)
     sauvegarder_users(data)
     await update.message.reply_text(
-        f"Ã¢Å“â€¦ Appareil rÃƒÂ©initialisÃƒÂ© pour <code>{echapper_html_texte(code_cible)}</code>.\n\n"
+        f"✅ Appareil réinitialisé pour <code>{echapper_html_texte(code_cible)}</code>.\n\n"
         "Le prochain utilisateur qui lance <code>/start CODE</code> pourra associer ce compte.",
         parse_mode=ParseMode.HTML,
     )
@@ -1794,16 +1859,16 @@ async def ban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = migrer_si_besoin(charger_users())
     uid_cible = trouver_uid_par_code(data, code_cible)
     if uid_cible is None:
-        await update.message.reply_text(f"Ã¢ÂÅ’ Aucun client trouvÃƒÂ© avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(f"❌ Aucun client trouvé avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
         return
 
     data[uid_cible]["banned"] = True
     sauvegarder_users(data)
-    await update.message.reply_text(f"Ã¢Å“â€¦ Client <code>{echapper_html_texte(code_cible)}</code> banni.", parse_mode=ParseMode.HTML)
+    await update.message.reply_text(f"✅ Client <code>{echapper_html_texte(code_cible)}</code> banni.", parse_mode=ParseMode.HTML)
     try:
         await context.bot.send_message(
             chat_id=int(uid_cible),
-            text="Ã°Å¸Å¡Â« Votre accÃƒÂ¨s a ÃƒÂ©tÃƒÂ© suspendu.\n\nVeuillez contacter l'administrateur.",
+            text="🚫 Votre accès a été suspendu.\n\nVeuillez contacter l'administrateur.",
             parse_mode=ParseMode.HTML,
         )
     except TelegramError:
@@ -1825,12 +1890,12 @@ async def unban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = migrer_si_besoin(charger_users())
     uid_cible = trouver_uid_par_code(data, code_cible)
     if uid_cible is None:
-        await update.message.reply_text(f"Ã¢ÂÅ’ Aucun client trouvÃƒÂ© avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(f"❌ Aucun client trouvé avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
         return
 
     data[uid_cible]["banned"] = False
     sauvegarder_users(data)
-    await update.message.reply_text(f"Ã¢Å“â€¦ Client <code>{echapper_html_texte(code_cible)}</code> dÃƒÂ©banni.", parse_mode=ParseMode.HTML)
+    await update.message.reply_text(f"✅ Client <code>{echapper_html_texte(code_cible)}</code> débanni.", parse_mode=ParseMode.HTML)
 
 
 @handler_securise
@@ -1848,7 +1913,7 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = migrer_si_besoin(charger_users())
     uid_cible = trouver_uid_par_code(data, code_cible)
     if uid_cible is None:
-        await update.message.reply_text(f"Ã¢ÂÅ’ Aucun client trouvÃƒÂ© avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(f"❌ Aucun client trouvé avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
         return
 
     user = data[uid_cible]
@@ -1865,7 +1930,7 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if abonnement_actif(user):
         statut = "VIP"
         pack = "Abonnement mensuel"
-        signaux = "IllimitÃƒÂ©"
+        signaux = "Illimité"
     elif user.get("vip"):
         statut = "VIP"
         pack = "Pack VIP classique"
@@ -1878,9 +1943,9 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     vip_debut = user.get("vip_debut")
     vip_fin = user.get("vip_fin")
     texte = (
-        "Ã¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€Â\n"
-        "Ã°Å¸â€˜Â¤ <b>CLIENT</b>\n"
-        "Ã¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€Â\n\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "👤 <b>CLIENT</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
         f"<b>Nom Telegram</b>\n{echapper_html_texte(nom)}\n\n"
         f"<b>Code client</b>\n<code>{echapper_html_texte(code_cible)}</code>\n\n"
         f"<b>Telegram ID</b>\n<code>{echapper_html_texte(user.get('telegram_id') or uid_cible)}</code>\n\n"
@@ -1888,11 +1953,11 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"<b>Nombre de signaux</b>\n{echapper_html_texte(signaux)}\n\n"
         f"<b>Pack actuel</b>\n{echapper_html_texte(pack)}\n\n"
         f"<b>Limite quotidienne</b>\n{texte_limite_journaliere(user).replace(chr(10), ' : ')}\n\n"
-        f"<b>Date de dÃƒÂ©but</b>\n{echapper_html_texte(formater_date(vip_debut) if vip_debut else '-')}\n\n"
+        f"<b>Date de début</b>\n{echapper_html_texte(formater_date(vip_debut) if vip_debut else '-')}\n\n"
         f"<b>Date d'expiration</b>\n{echapper_html_texte(formater_date(vip_fin) if vip_fin else '-')}\n\n"
         f"<b>Jours restants</b>\n{jours_restants_jusqua(vip_fin) if vip_fin else 0}\n\n"
         f"<b>Compte banni</b>\n{'Oui' if user.get('banned', False) else 'Non'}\n\n"
-        "Ã¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€Â"
+        "━━━━━━━━━━━━━━━━━━"
     )
     await update.message.reply_text(texte, parse_mode=ParseMode.HTML)
 
@@ -1911,13 +1976,13 @@ async def addsignal_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     code_cible = context.args[0].upper()
     nombre = int(context.args[1])
     if nombre <= 0 or nombre > 100000:
-        await update.message.reply_text("Ã¢ÂÅ’ Nombre de signaux invalide.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text("❌ Nombre de signaux invalide.", parse_mode=ParseMode.HTML)
         return
 
     data = migrer_si_besoin(charger_users())
     uid_cible = trouver_uid_par_code(data, code_cible)
     if uid_cible is None:
-        await update.message.reply_text(f"Ã¢ÂÅ’ Aucun client trouvÃƒÂ© avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(f"❌ Aucun client trouvé avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
         return
 
     user = data[uid_cible]
@@ -1934,7 +1999,7 @@ async def addsignal_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sauvegarder_users(data)
 
     await update.message.reply_text(
-        f"Ã¢Å“â€¦ <b>{nombre}</b> signal{'s' if nombre > 1 else ''} ajoutÃƒÂ©{'s' if nombre > 1 else ''} au client <code>{echapper_html_texte(code_cible)}</code>.\n"
+        f"✅ <b>{nombre}</b> signal{'s' if nombre > 1 else ''} ajouté{'s' if nombre > 1 else ''} au client <code>{echapper_html_texte(code_cible)}</code>.\n"
         f"Il lui reste maintenant <b>{total}</b> signaux.",
         parse_mode=ParseMode.HTML,
     )
@@ -1942,15 +2007,15 @@ async def addsignal_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(
             chat_id=int(uid_cible),
             text=(
-                "Ã¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€Â\n"
-                "Ã°Å¸Å½â€° <b>Recharge effectuÃƒÂ©e</b>\n"
-                "Ã¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€Â\n\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "🎉 <b>Recharge effectuée</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n\n"
                 "L'administrateur vient de vous ajouter :\n\n"
-                f"Ã°Å¸Å½Å¸ <b>{nombre}</b> signaux.\n\n"
+                f"🎟 <b>{nombre}</b> signaux.\n\n"
                 "Il vous reste :\n\n"
-                f"Ã°Å¸Å½Å¸ <b>{total}</b> signaux.\n\n"
+                f"🎟 <b>{total}</b> signaux.\n\n"
                 "Bonne utilisation.\n\n"
-                "Ã¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€Â"
+                "━━━━━━━━━━━━━━━━━━"
             ),
             parse_mode=ParseMode.HTML,
         )
@@ -1973,7 +2038,7 @@ async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = migrer_si_besoin(charger_users())
     uid_cible = trouver_uid_par_code(data, code_cible)
     if uid_cible is None:
-        await update.message.reply_text(f"Ã¢ÂÅ’ Aucun client trouvÃƒÂ© avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(f"❌ Aucun client trouvé avec le code <code>{echapper_html_texte(code_cible)}</code>.", parse_mode=ParseMode.HTML)
         return
 
     data[uid_cible] = {
@@ -1990,7 +2055,7 @@ async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     }
     sauvegarder_users(data)
     await update.message.reply_text(
-        f"Ã¢Å“â€¦ Client <code>{echapper_html_texte(code_cible)}</code> rÃƒÂ©initialisÃƒÂ© complÃƒÂ¨tement.",
+        f"✅ Client <code>{echapper_html_texte(code_cible)}</code> réinitialisé complètement.",
         parse_mode=ParseMode.HTML,
     )
 
@@ -2003,7 +2068,7 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     sauvegarder_admin_id(update.effective_user.id)
     context.user_data["broadcast_waiting"] = True
-    await update.message.reply_text("Ã¢Å“ÂÃ¯Â¸Â Envoyez le message ÃƒÂ  diffuser.", parse_mode=ParseMode.HTML)
+    await update.message.reply_text("✍️ Envoyez le message à diffuser.", parse_mode=ParseMode.HTML)
 
 
 async def finaliser_action_limite_journaliere(context, chat_id, pending, limite_jour=None):
@@ -2100,11 +2165,11 @@ async def broadcast_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             echecs += 1
 
     await update.message.reply_text(
-        "Ã¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€Â\n"
-        "Ã°Å¸â€œÂ¢ <b>Diffusion terminÃƒÂ©e</b>\n\n"
-        f"EnvoyÃƒÂ© :\n<b>{envoyes}</b> utilisateurs\n\n"
-        f"Ãƒâ€°chec :\n<b>{echecs}</b> utilisateurs\n"
-        "Ã¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€ÂÃ¢â€Â",
+        "━━━━━━━━━━━━━━━━━━\n"
+        "📢 <b>Diffusion terminée</b>\n\n"
+        f"Envoyé :\n<b>{envoyes}</b> utilisateurs\n\n"
+        f"Échec :\n<b>{echecs}</b> utilisateurs\n"
+        "━━━━━━━━━━━━━━━━━━",
         parse_mode=ParseMode.HTML,
     )
 
@@ -2133,17 +2198,17 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 bientot.append((user.get("code", "?"), jours))
 
     texte = (
-        "ðŸ“Š Statistiques du bot :\n\n"
-        f"ðŸ‘¥ Total clients : {total}\n"
-        f"ðŸ’Ž Abonnements VIP illimitÃ©s : {abonnements}\n"
-        f"ðŸ‘‘ VIP classiques : {vip_classiques}\n"
-        f"ðŸ†“ Membres gratuits : {gratuits}\n"
+        "📊 Statistiques du bot :\n\n"
+        f"👥 Total clients : {total}\n"
+        f"💎 Abonnements VIP illimités : {abonnements}\n"
+        f"👑 VIP classiques : {vip_classiques}\n"
+        f"🆓 Membres gratuits : {gratuits}\n"
         f"📅 Limites quotidiennes actives : {limites_actives}"
     )
     if bientot:
-        texte += "\n\nâš ï¸ <b>Abonnements qui expirent bientÃ´t :</b>"
+        texte += "\n\n⚠️ <b>Abonnements qui expirent bientôt :</b>"
         for code, jours in bientot:
-            texte += f"\nâ€¢ <code>{echapper_html_texte(code)}</code> â€” expire dans {jours} jour{'s' if jours > 1 else ''}"
+            texte += f"\n• <code>{echapper_html_texte(code)}</code> — expire dans {jours} jour{'s' if jours > 1 else ''}"
 
     await update.message.reply_text(texte, parse_mode=ParseMode.HTML)
 
@@ -2156,22 +2221,22 @@ async def admin_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     sauvegarder_admin_id(update.effective_user.id)
     await update.message.reply_text(
-        "ðŸ›  Commandes admin disponibles :\n\n"
-        "<code>/clients</code> â€” Liste tous les clients et leur statut\n"
-        "<code>/stats</code> â€” Statistiques gÃ©nÃ©rales du bot\n"
-        "<code>/recharge CODE NOMBRE</code> â€” Recharge un VIP classique\n"
-        "<code>/vip CODE</code> â€” Active le VIP classique, sans signaux automatiques\n"
-        "<code>/devip CODE</code> â€” Retire le statut VIP d'un client\n"
-        "<code>/abonnement CODE</code> â€” Abonnement VIP illimitÃ© 30j\n"
-        "<code>/desabo CODE</code> â€” Coupe l'abonnement mensuel d'un client\n"
-        "<code>/resetdevice CODE</code> â€” RÃ©initialise le Telegram ID associÃ©\n"
-        "<code>/ban CODE</code> â€” Bannit dÃ©finitivement un client\n"
-        "<code>/unban CODE</code> â€” Retire le bannissement\n"
-        "<code>/info CODE</code> â€” Affiche la fiche complÃ¨te du client\n"
-        "<code>/addsignal CODE NOMBRE</code> â€” Ajoute des signaux au solde\n"
-        "<code>/reset CODE</code> â€” RÃ©initialise complÃ¨tement un client\n"
-        "<code>/broadcast</code> â€” Diffuse un message Ã  tous les utilisateurs\n"
-        "<code>/admin</code> â€” Affiche ce menu",
+        "🛠 Commandes admin disponibles :\n\n"
+        "<code>/clients</code> — Liste tous les clients et leur statut\n"
+        "<code>/stats</code> — Statistiques générales du bot\n"
+        "<code>/recharge CODE NOMBRE</code> — Recharge un VIP classique\n"
+        "<code>/vip CODE</code> — Active le VIP classique, sans signaux automatiques\n"
+        "<code>/devip CODE</code> — Retire le statut VIP d'un client\n"
+        "<code>/abonnement CODE</code> — Abonnement VIP illimité 30j\n"
+        "<code>/desabo CODE</code> — Coupe l'abonnement mensuel d'un client\n"
+        "<code>/resetdevice CODE</code> — Réinitialise le Telegram ID associé\n"
+        "<code>/ban CODE</code> — Bannit définitivement un client\n"
+        "<code>/unban CODE</code> — Retire le bannissement\n"
+        "<code>/info CODE</code> — Affiche la fiche complète du client\n"
+        "<code>/addsignal CODE NOMBRE</code> — Ajoute des signaux au solde\n"
+        "<code>/reset CODE</code> — Réinitialise complètement un client\n"
+        "<code>/broadcast</code> — Diffuse un message à tous les utilisateurs\n"
+        "<code>/admin</code> — Affiche ce menu",
         parse_mode=ParseMode.HTML,
     )
 
@@ -2190,9 +2255,9 @@ async def bouton_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             deja_en_cours = False
 
     if deja_en_cours:
-        await query.answer("â³ Une analyse est dÃ©jÃ  en cours.", show_alert=False)
+        await query.answer("⏳ Une analyse est déjà en cours.", show_alert=False)
         msg = await query.message.reply_text(
-            "â³ Une analyse est dÃ©jÃ  en cours.\n\nPatiente quelques secondes...",
+            "⏳ Une analyse est déjà en cours.\n\nPatiente quelques secondes...",
             parse_mode=ParseMode.HTML,
         )
         sauvegarder_message_id(user_id, msg.message_id)
@@ -2219,7 +2284,7 @@ async def bouton_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if attente > 0:
             msg = await remplacer_message(
                 query,
-                "â³ <b>Le robot termine l'analyse prÃ©cÃ©dente.</b>\n\n"
+                "⏳ <b>Le robot termine l'analyse précédente.</b>\n\n"
                 "Temps restant :\n\n"
                 f"<b>{attente} seconde{'s' if attente > 1 else ''}.</b>",
             )
@@ -2291,9 +2356,9 @@ async def bouton_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not opportunite_marche_disponible(user):
             msg = await remplacer_message(
                 query,
-                "âš ï¸ <b>Analyse du marchÃ© en cours.</b>\n\n"
-                "Aucune opportunitÃ© fiable dÃ©tectÃ©e.\n\n"
-                "RÃ©essaie dans 4 minutes.",
+                "⚠️ <b>Analyse du marché en cours.</b>\n\n"
+                "Aucune opportunité fiable détectée.\n\n"
+                "Réessaie dans 4 minutes.",
                 bouton_signal(
                     restants=user.get("restants"),
                     vip=user.get("vip", False),
@@ -2307,7 +2372,7 @@ async def bouton_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not signal_txt:
             msg = await remplacer_message(
                 query,
-                "âš ï¸ Impossible de gÃ©nÃ©rer une prÃ©diction pour le moment.\n\nRÃ©essaie dans quelques instants.",
+                "⚠️ Impossible de générer une prédiction pour le moment.\n\nRéessaie dans quelques instants.",
                 bouton_signal(
                     restants=user.get("restants"),
                     vip=user.get("vip", False),
@@ -2342,8 +2407,8 @@ async def bouton_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 texte = (
                     f"{signal_txt}\n\n"
-                    "âš ï¸ <b>Dernier signal VIP utilisÃ©.</b>\n"
-                    "ðŸ’Ž Contactez l'administrateur pour recharger votre compte."
+                    "⚠️ <b>Dernier signal VIP utilisé.</b>\n"
+                    "💎 Contactez l'administrateur pour recharger votre compte."
                 )
                 markup = bouton_vip()
         else:
@@ -2354,8 +2419,8 @@ async def bouton_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 texte = (
                     f"{signal_txt}\n\n"
-                    "âŒ Vous avez Ã©puisÃ© vos signaux gratuits.\n\n"
-                    "ðŸ’Ž Contactez l'administrateur pour recharger votre compte."
+                    "❌ Vous avez épuisé vos signaux gratuits.\n\n"
+                    "💎 Contactez l'administrateur pour recharger votre compte."
                 )
                 markup = bouton_vip()
 
@@ -2375,8 +2440,8 @@ async def compte_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     
     msg = await remplacer_message(
         query,
-        "ðŸ‘‘ <b>MON COMPTE</b>\n\n"
-        "SÃ©lectionne une option :",
+        "👑 <b>MON COMPTE</b>\n\n"
+        "Sélectionne une option :",
         bouton_compte(),
     )
     sauvegarder_message_id(user_id, msg.message_id)
@@ -2391,8 +2456,8 @@ async def vip_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     msg = await modifier_message(
         query,
-        "ðŸ’Ž <b>ESPACE VIP & SUPPORT</b>\n\n"
-        "SÃ©lectionne une option :",
+        "💎 <b>ESPACE VIP & SUPPORT</b>\n\n"
+        "Sélectionne une option :",
         bouton_vip_menu(),
     )
     sauvegarder_message_id(user_id, msg.message_id)
@@ -2411,7 +2476,7 @@ async def retour_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     msg = await remplacer_message(
         query,
-        "ðŸŽ° <b>MENU PRINCIPAL</b>\n\nChoisir une action :",
+        "🎰 <b>MENU PRINCIPAL</b>\n\nChoisir une action :",
         bouton_signal(restants=restants, vip=user.get("vip", False), illimite=abonnement_actif(user)),
     )
     sauvegarder_message_id(user_id, msg.message_id)
@@ -2425,21 +2490,21 @@ async def vip_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     msg = await modifier_message(
         query,
-        "ðŸ’Ž <b>PACKS VIP</b>\n\n"
-        "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n"
-        "ðŸ¥‰ <b>Starter</b>\n"
-        "100 signaux â†’ 2 000 FCFA\n\n"
-        "ðŸ¥ˆ <b>Standard</b>\n"
-        "250 signaux â†’ 4 000 FCFA\n\n"
-        "ðŸ¥‡ <b>Pro</b>\n"
-        "500 signaux â†’ 7 000 FCFA\n\n"
-        "ðŸ‘‘ <b>VIP Mensuel</b>\n"
-        "â™¾ï¸ Signaux illimitÃ©s pendant 30 jours\n"
+        "💎 <b>PACKS VIP</b>\n\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🥉 <b>Starter</b>\n"
+        "100 signaux → 2 000 FCFA\n\n"
+        "🥈 <b>Standard</b>\n"
+        "250 signaux → 4 000 FCFA\n\n"
+        "🥇 <b>Pro</b>\n"
+        "500 signaux → 7 000 FCFA\n\n"
+        "👑 <b>VIP Mensuel</b>\n"
+        "♾️ Signaux illimités pendant 30 jours\n"
         "12 000 FCFA\n"
-        "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n\n"
-        "<b>ðŸ’³ Paiement :</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        "<b>💳 Paiement :</b>\n"
         "Wave / Moov Money\n\n"
-        "<b>ðŸ“ž Contact Admin</b>\n"
+        "<b>📞 Contact Admin</b>\n"
         f"{admin_username_html()}",
         bouton_vip_pack(),
     )
@@ -2455,15 +2520,15 @@ async def historique_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     historique = data[uid].get("historique_signaux", [])[-4:]
 
     if not historique:
-        texte = "ðŸ“Š <b>Derniers signaux</b>\n\nAucun signal enregistrÃ© pour le moment."
+        texte = "📊 <b>Derniers signaux</b>\n\nAucun signal enregistré pour le moment."
     else:
-        lignes = ["ðŸ“Š <b>Derniers signaux</b>\n"]
+        lignes = ["📊 <b>Derniers signaux</b>\n"]
         for entree in reversed(historique):
             signal = entree.get("signal", "")
             match = re.search(r"Multiplicateur\*\n`([0-9]+(?:\.[0-9]+)?)x`", signal)
             if match:
                 lignes.append(f"<code>{echapper_html_texte(match.group(1))}x</code>")
-        texte = "\n\n".join(lignes) if len(lignes) > 1 else "ðŸ“Š <b>Derniers signaux</b>\n\nAucun signal lisible."
+        texte = "\n\n".join(lignes) if len(lignes) > 1 else "📊 <b>Derniers signaux</b>\n\nAucun signal lisible."
 
     msg = await remplacer_message(query, texte, bouton_compte())
     sauvegarder_message_id(user_id, msg.message_id)
@@ -2483,31 +2548,31 @@ async def abonnement_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     if abonnement_actif(user):
         limite = texte_limite_journaliere(user)
         texte = (
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n"
-            "ðŸ‘‘ <b>Mon abonnement</b>\n\n"
-            f"ðŸ“… DÃ©but\n<b>{echapper_html_texte(formater_date(user.get('vip_debut')))}</b>\n\n"
-            "ðŸŽŸ Signaux\n<b>â™¾ï¸ IllimitÃ©</b>\n\n"
+            "━━━━━━━━━━━━━━\n"
+            "👑 <b>Mon abonnement</b>\n\n"
+            f"📅 Début\n<b>{echapper_html_texte(formater_date(user.get('vip_debut')))}</b>\n\n"
+            "🎟 Signaux\n<b>♾️ Illimité</b>\n\n"
             f"{limite}\n\n"
-            f"ðŸ“† Expiration\n<b>{echapper_html_texte(formater_date(user.get('vip_fin')))}</b>\n"
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”"
+            f"📆 Expiration\n<b>{echapper_html_texte(formater_date(user.get('vip_fin')))}</b>\n"
+            "━━━━━━━━━━━━━━"
         )
     elif user.get("vip"):
         limite = texte_limite_journaliere(user)
         texte = (
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n"
-            "ðŸ‘‘ <b>VIP classique</b>\n\n"
-            "ðŸŽŸ Signaux restants\n"
+            "━━━━━━━━━━━━━━\n"
+            "👑 <b>VIP classique</b>\n\n"
+            "🎟 Signaux restants\n"
             f"<b>{normaliser_signaux_vip(user)}</b>\n\n"
             f"{limite}\n"
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”"
+            "━━━━━━━━━━━━━━"
         )
     else:
         texte = (
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n"
-            "ðŸ†“ <b>Compte gratuit</b>\n\n"
-            "ðŸŽŸ Signaux restants\n"
+            "━━━━━━━━━━━━━━\n"
+            "🆓 <b>Compte gratuit</b>\n\n"
+            "🎟 Signaux restants\n"
             f"<b>{normaliser_signaux_gratuits(user)}</b>\n"
-            "â”â”â”â”â”â”â”â”â”â”â”â”â”â”"
+            "━━━━━━━━━━━━━━"
         )
 
     msg = await remplacer_message(query, texte, bouton_compte())
@@ -2523,20 +2588,20 @@ async def support_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     msg = await remplacer_message(
         query,
-        "ðŸ“ž <b>SUPPORT OFFICIEL</b>\n\n"
-        "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n\n"
+        "📞 <b>SUPPORT OFFICIEL</b>\n\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         "<b>Besoin d'aide ?</b>\n\n"
         "Nous sommes disponibles pour :\n\n"
-        "ðŸ’³ Recharge de signaux\n"
-        "ðŸ‘‘ Activation VIP\n"
-        "â™¾ï¸ Abonnement mensuel\n"
-        "â“ Questions sur le bot\n"
-        "âš™ï¸ Assistance technique\n"
-        "ðŸ’° ProblÃ¨me de paiement\n\n"
-        "â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n\n"
-        "<b>ðŸ‘¤ Contact de l'administrateur</b>\n\n"
-        f"ðŸ‘‰ {admin_username_html()}\n\n"
-        "â° RÃ©ponse gÃ©nÃ©ralement en quelques minutes.",
+        "💳 Recharge de signaux\n"
+        "👑 Activation VIP\n"
+        "♾️ Abonnement mensuel\n"
+        "❓ Questions sur le bot\n"
+        "⚙️ Assistance technique\n"
+        "💰 Problème de paiement\n\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "<b>👤 Contact de l'administrateur</b>\n\n"
+        f"👉 {admin_username_html()}\n\n"
+        "⏰ Réponse généralement en quelques minutes.",
         bouton_vip_menu(),
     )
     sauvegarder_message_id(user_id, msg.message_id)
@@ -2551,8 +2616,8 @@ async def code_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     msg = await remplacer_message(
         query,
-        f"â„¹ï¸ <b>Mon code client</b>\n\n<code>{echapper_html_texte(data[uid]['code'])}</code>\n\n"
-        "Ce code te permet de recharger tes signaux auprÃ¨s de l'admin.",
+        f"ℹ️ <b>Mon code client</b>\n\n<code>{echapper_html_texte(data[uid]['code'])}</code>\n\n"
+        "Ce code te permet de recharger tes signaux auprès de l'admin.",
         bouton_compte(),
     )
     sauvegarder_message_id(user_id, msg.message_id)
@@ -2565,7 +2630,7 @@ async def effacer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         await query.message.delete()
     except TelegramError:
-        logger.info("Message dÃ©jÃ  supprimÃ© ou inaccessible.")
+        logger.info("Message déjà supprimé ou inaccessible.")
 
 
 async def verifier_expirations(context: ContextTypes.DEFAULT_TYPE):
@@ -2601,10 +2666,10 @@ async def verifier_expirations(context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.send_message(
                     chat_id=admin_id,
                     text=(
-                        "âš ï¸ <b>Abonnement VIP expirÃ© automatiquement !</b>\n\n"
-                        f"ðŸ”‘ Code client : <code>{echapper_html_texte(code)}</code>\n"
-                        f"ðŸ“† Date d'expiration : <b>{echapper_html_texte(date_fin)}</b>\n\n"
-                        "Le statut VIP et l'accÃ¨s illimitÃ© ont Ã©tÃ© retirÃ©s."
+                        "⚠️ <b>Abonnement VIP expiré automatiquement !</b>\n\n"
+                        f"🔑 Code client : <code>{echapper_html_texte(code)}</code>\n"
+                        f"📆 Date d'expiration : <b>{echapper_html_texte(date_fin)}</b>\n\n"
+                        "Le statut VIP et l'accès illimité ont été retirés."
                     ),
                     parse_mode=ParseMode.HTML,
                 )
@@ -2625,13 +2690,13 @@ class HealthHandler(BaseHTTPRequestHandler):
 def lancer_serveur():
     port = int(os.environ.get("PORT", "10000"))
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
-    logger.info("Serveur de santÃ© dÃ©marrÃ© sur le port %s.", port)
+    logger.info("Serveur de santé démarré sur le port %s.", port)
     server.serve_forever()
 
 
 async def supprimer_webhook(application: Application):
     await application.bot.delete_webhook(drop_pending_updates=True)
-    logger.info("Webhook supprimÃ©. DÃ©marrage du polling.")
+    logger.info("Webhook supprimé. Démarrage du polling.")
 
 
 def creer_application():
@@ -2679,7 +2744,7 @@ def creer_application():
     if app.job_queue:
         app.job_queue.run_repeating(verifier_expirations, interval=86400, first=60)
     else:
-        logger.warning("Job queue indisponible. VÃ©rifie python-telegram-bot[job-queue] dans requirements.txt.")
+        logger.warning("Job queue indisponible. Vérifie python-telegram-bot[job-queue] dans requirements.txt.")
 
     return app
 
@@ -2687,7 +2752,7 @@ def creer_application():
 def main():
     threading.Thread(target=lancer_serveur, daemon=True).start()
     app = creer_application()
-    logger.info("Bot dÃ©marrÃ©.")
+    logger.info("Bot démarré.")
     app.run_polling(
         poll_interval=1.0,
         timeout=30,
