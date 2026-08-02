@@ -928,9 +928,17 @@ def derniers_multiplicateurs(user, limite=8):
     valeurs = set()
     for entree in user.get("historique_signaux", [])[-limite:]:
         signal = entree.get("signal", "")
-        match = re.search(r"Multiplicateur\*\n`([0-9]+(?:\.[0-9]+)?)x`", signal)
+        # Supporte HTML <code> ou backticks et normalise à 2 décimales
+        match = re.search(
+            r"Multiplicateur(?:</b>|\*)\s*\n\s*(?:<code>|`)?\s*([0-9]+(?:\.[0-9]+)?)x(?:</code>|`)?",
+            signal,
+        )
         if match:
-            valeurs.add(match.group(1))
+            try:
+                num = float(match.group(1))
+                valeurs.add(f"{num:.2f}")
+            except (TypeError, ValueError):
+                valeurs.add(match.group(1))
     return valeurs
 
 
@@ -1008,49 +1016,91 @@ async def lancer_animation_analyse(query, user_id):
 
 
 def delai_signal_depuis_coefficient(coefficient):
-    if coefficient >= 9.5:
-        return random.randint(1, 2)
-    if coefficient >= 9:
-        return random.randint(2, 3)
-    if coefficient >= 8:
-        return random.randint(4, 5)
-    return random.randint(6, 7)
+    """
+    Retourne un délai en minutes entre 4 et 7.
+    Plus le multiplicateur est élevé, plus le délai est faible.
+    Plages choisies pour donner une progression naturelle :
+      coef < 2.7  -> 7 minutes
+      2.7 <= coef < 3.2 -> 6 minutes
+      3.2 <= coef < 4.0 -> 5 minutes
+      coef >= 4.0 -> 4 minutes
+    """
+    try:
+        c = float(coefficient)
+    except (TypeError, ValueError):
+        return random.randint(4, 7)
+
+    if c >= 4.0:
+        return 4
+    if c >= 3.2:
+        return 5
+    if c >= 2.7:
+        return 6
+    return 7
 
 
 def generer_signal(user=None):
+    """
+    Génération pondérée du multiplicateur (2.00 - 5.00), assurance indépendante (1.50 - 3.00),
+    heure calculée en fonction du multiplicateur (4-7 minutes), et formatage premium.
+    Ne retourne plus l'indice fiable et n'affiche que :
+      🎯 Multiplicateur
+      🛡 Assurance
+      🕒 Heure
+    """
     heure_date = datetime.datetime.now()
     heure_minute = heure_date.minute
     heure_hour = heure_date.hour
 
+    # Conserver les mêmes restrictions horaires existantes
     if 16 <= heure_hour < 17:
         return "⏳ <b>Analyse en cours...</b>\n\nVeuillez réessayer dans une heure.", False
     if 13 <= heure_minute < 14:
         return "🔄 <b>Intervalle de jeu détecté.</b>\nVeuillez réessayer dans une heure.", False
 
     deja_vus = derniers_multiplicateurs(user or {})
-    coefficient_number = round(random.uniform(7.00, 10.00), 2)
+
+    # Définition des plages pondérées
+    plages = [
+        (2.00, 2.80, 0.25),
+        (2.81, 3.50, 0.40),
+        (3.51, 4.20, 0.25),
+        (4.21, 5.00, 0.10),
+    ]
+    poids = [p[2] for p in plages]
+
+    # Tirage d'une plage selon les poids
+    plage_index = random.choices(range(len(plages)), weights=poids, k=1)[0]
+    low, high, _ = plages[plage_index]
+
+    # Tirages pour éviter duplications récentes. On formate toujours avec 2 décimales.
+    coefficient_number = None
     for _ in range(12):
-        if f"{coefficient_number}" not in deja_vus:
+        candidate = round(random.uniform(low, high), 2)
+        cand_str = f"{candidate:.2f}"
+        if cand_str not in deja_vus:
+            coefficient_number = candidate
             break
-        coefficient_number = round(random.uniform(7.00, 10.00), 2)
+    if coefficient_number is None:
+        # Si échec après tentatives, on accepte un tirage même s'il est présent dans l'historique
+        coefficient_number = round(random.uniform(low, high), 2)
 
-    half_number = round(coefficient_number / 2, 2)
-    reliability = random.uniform(1.50, 2.50)
-    heure_date = heure_date + datetime.timedelta(minutes=delai_signal_depuis_coefficient(coefficient_number))
-    niveau = niveau_depuis_coefficient(coefficient_number)
+    # Assurance indépendante entre 1.50 et 3.00
+    assurance = round(random.uniform(1.50, 3.00), 2)
 
+    # Calcul de l'heure future (minutes) en fonction du multiplicateur
+    minutes = delai_signal_depuis_coefficient(coefficient_number)
+    heure_date = heure_date + datetime.timedelta(minutes=minutes)
+
+    # Formatage final (2 décimales pour tous)
     message = (
         "━━━━━━━━━━━━━━━━━━\n"
-        "🚀 <b>LUCKY JET SIGNAL</b>\n"
+        "🚀 <b>LUCKY JET AI</b>\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         "🎯 <b>Multiplicateur</b>\n"
-        f"<code>{coefficient_number}x</code>\n\n"
+        f"<code>{coefficient_number:.2f}x</code>\n\n"
         "🛡 <b>Assurance</b>\n"
-        f"<code>{half_number}x</code>\n\n"
-        "📊 <b>Niveau</b>\n"
-        f"<code>{niveau}</code>\n\n"
-        "✅ <b>Indice fiable</b>\n"
-        f"<code>{reliability:.2f}x</code>\n\n"
+        f"<code>{assurance:.2f}x</code>\n\n"
         "🕒 <b>Heure</b>\n"
         f"<code>{formater_heure_signal(heure_date)}</code>\n\n"
         "━━━━━━━━━━━━━━━━━━\n"
