@@ -10,7 +10,6 @@ import random
 import re
 import string
 import threading
-import time
 from functools import wraps
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from json import JSONDecodeError
@@ -41,9 +40,11 @@ ANALYSE_MAX_SECONDS = 15
 HISTORIQUE_LIMIT = 100
 OPPORTUNITE_REFUS_PROBABILITY = 0.12
 
-# Reconnexion / queue config
-DB_RETRY_INTERVAL = int(os.getenv("DB_RETRY_INTERVAL", "30"))  # secondes entre tentatives
-ALLOW_JSON_FALLBACK = os.getenv("ALLOW_JSON_FALLBACK", "false").lower() == "true"
+# --- Nouvelle configuration pour journal des ventes ---
+# mettre LOG_GROUP_ID via env, ex: -1001234567890
+LOG_GROUP_ID = int(os.environ.get("LOG_GROUP_ID", "0"))
+SALES_LOG_KEY = "sales_log"
+
 
 def admin_username_html():
     return f"@{html.escape(ADMIN_USERNAME)}"
@@ -68,12 +69,6 @@ db_warning_logged = False
 Jsonb = None
 analyses_lock = threading.Lock()
 analyses_en_cours = set()
-
-# Reconnecteur / queue globals
-db_reconnect_thread_started = False
-db_reconnect_lock = threading.Lock()
-write_queue = []  # liste de tuples: (path, data)
-write_queue_lock = threading.Lock()
 
 
 def copie_defaut(default):
@@ -144,73 +139,25 @@ def avertir_stockage_json(message):
 
 
 def get_db_pool():
-    """
-    Tentative rapide d'initialisation du pool PostgreSQL.
-    - Si DATABASE_URL absent : retourne None (mode développement JSON).
-    - Si present : tente une initialisation rapide une seule fois.
-      Si échec, on met db_disabled=True et laisse le reconnecteur en arrière-plan retenter.
-    """
     global db_pool, db_disabled, Jsonb
-
-    database_url = os.getenv("DATABASE_URL")
-    if not database_url:
-        # Pas de DB configurée -> stockage JSON comme avant
-        if not db_disabled:
+    if db_disabled:
+        return None
+    if db_pool is None:
+        database_url = os.getenv("DATABASE_URL")
+        if not database_url:
             avertir_stockage_json("DATABASE_URL absente.")
             db_disabled = True
-        return None
-
-    # Si pool déjà initialisé, retournez-le
-    if db_pool is not None:
-        return db_pool
-
-    try:
-        # Importer les modules nécessaires
-        PsycopgConnectionPool = importlib.import_module("psycopg_pool").ConnectionPool
-        PsycopgJsonb = importlib.import_module("psycopg.types.json").Jsonb
-        Jsonb = PsycopgJsonb
-
-        # Créer un pool minimal (test rapide)
-        pool = PsycopgConnectionPool(
-            database_url,
-            min_size=1,
-            max_size=int(os.getenv("DB_POOL_MAX_SIZE", "5")),
-        )
-
-        # Vérifier rapidement la connexion
+            return None
         try:
-            with pool.connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT 1")
-                    _ = cur.fetchone()
+            PsycopgConnectionPool = importlib.import_module("psycopg_pool").ConnectionPool
+            PsycopgJsonb = importlib.import_module("psycopg.types.json").Jsonb
+            Jsonb = PsycopgJsonb
+            db_pool = PsycopgConnectionPool(database_url, min_size=1, max_size=int(os.getenv("DB_POOL_MAX_SIZE", "5")))
         except Exception as exc:
-            # impossible de joindre la DB pour l'instant : laisse le reconnecteur la gérer
-            logger.warning("PostgreSQL présent mais indisponible pour l'instant: %s", exc)
-            try:
-                pool.close()
-            except Exception:
-                pass
-            db_pool = None
+            logger.warning("PostgreSQL indisponible (%s). Utilisation du stockage JSON.", exc)
             db_disabled = True
             return None
-
-        # Succès
-        db_pool = pool
-        db_disabled = False
-        logger.info("Connexion PostgreSQL initialisée avec succès.")
-        return db_pool
-
-    except ModuleNotFoundError as exc:
-        # Dépendance manquante : log et on démarre en mode dégradé si ALLOW_JSON_FALLBACK autorise
-        logger.exception("Module PostgreSQL manquant: %s", exc)
-        db_pool = None
-        db_disabled = True
-        return None
-    except Exception as exc:
-        logger.exception("Erreur lors de l'initialisation PostgreSQL: %s", exc)
-        db_pool = None
-        db_disabled = True
-        return None
+    return db_pool
 
 
 def initialiser_base_de_donnees():
@@ -275,10 +222,6 @@ def initialiser_base_de_donnees():
 
 def migrer_json_vers_postgres_si_vide():
     pool = get_db_pool()
-    # si pool est None, on ne fait rien (la migration sera tentée par le reconnecteur)
-    if pool is None:
-        logger.info("Pool non disponible, migration JSON->Postgres différée.")
-        return
     with pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM users")
@@ -392,26 +335,6 @@ def sauvegarder_users_postgres(cur, data, supprimer_absents=True):
 
 
 def lire_json(path, default):
-    # Si DATABASE_URL est présente mais DB indispo et fallback JSON non autorisé,
-    # on lit à partir du cache mémoire si possible, ou renvoie default.
-    if os.getenv("DATABASE_URL") and db_disabled and not ALLOW_JSON_FALLBACK:
-        with storage_lock:
-            if path in storage_cache:
-                return storage_cache[path]
-            # Si pas en cache, on essaye de lire le fichier local (utile en dev), mais on log l'avertissement.
-            if os.path.exists(path):
-                try:
-                    with open(path, "r", encoding="utf-8") as f:
-                        valeur = json.load(f)
-                        storage_cache[path] = valeur
-                        logger.warning("Lecture locale utilisée pour %s alors que PostgreSQL indisponible.", path)
-                        return valeur
-                except Exception:
-                    logger.exception("Impossible de lire le fichier local %s en mode dégradé.", path)
-            # Pas de donnée locale connue -> retourner valeur par défaut (dégradé)
-            logger.warning("PostgreSQL indisponible et aucune donnée locale pour %s. Retour valeur par défaut.", path)
-            return copie_defaut(default)
-
     if not initialiser_base_de_donnees():
         return lire_json_fichier(path, default)
     with storage_lock:
@@ -445,155 +368,7 @@ def lire_json(path, default):
         return valeur
 
 
-def _write_to_db_immediate(path, data):
-    """
-    Écriture immédiate en base (assume db_pool non None). Utilisé lors du flush.
-    Reprend la logique de ecrire_json() pour la branche PostgreSQL.
-    """
-    global Jsonb, db_pool
-    pool = db_pool
-    if pool is None:
-        raise RuntimeError("_write_to_db_immediate appelé sans pool actif")
-
-    with pool.connection() as conn:
-        with conn.cursor() as cur:
-            if path == DATA_FILE:
-                # sauvegarder users dict complet
-                sauvegarder_users_postgres(cur, data, supprimer_absents=True)
-            elif path == ADMIN_ID_FILE:
-                cur.execute(
-                    """
-                    INSERT INTO administrateurs (key, data, updated_at)
-                    VALUES ('main', %s, NOW())
-                    ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
-                    """,
-                    (Jsonb(data),),
-                )
-            elif path == SECURITY_LOG_FILE:
-                cur.execute(
-                    """
-                    INSERT INTO statistiques (key, data, updated_at)
-                    VALUES ('security_log', %s, NOW())
-                    ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
-                    """,
-                    (Jsonb(data[-1000:] if isinstance(data, list) else data),),
-                )
-            elif path == "data.json":
-                cur.execute(
-                    """
-                    INSERT INTO statistiques (key, data, updated_at)
-                    VALUES ('main', %s, NOW())
-                    ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
-                    """,
-                    (Jsonb(data),),
-                )
-            else:
-                cur.execute(
-                    """
-                    INSERT INTO statistiques (key, data, updated_at)
-                    VALUES (%s, %s, NOW())
-                    ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
-                    """,
-                    (path, Jsonb(data)),
-                )
-        conn.commit()
-
-
-def flush_write_queue():
-    """
-    Vider la file d'écritures vers Postgres quand db_pool disponible.
-    """
-    global write_queue
-    if db_pool is None:
-        return
-
-    with write_queue_lock:
-        queue_copy = list(write_queue)
-        write_queue = []
-
-    for path, data in queue_copy:
-        try:
-            _write_to_db_immediate(path, data)
-            logger.info("Flushé en DB : %s", path)
-        except Exception:
-            logger.exception("Échec du flush en DB pour %s, re-queue.", path)
-            # re-queue en tête si échec
-            with write_queue_lock:
-                write_queue.insert(0, (path, data))
-            break  # arrêter pour éviter boucle infinie
-
-
-def start_db_reconnector():
-    """
-    Thread qui retente régulièrement la connexion à PostgreSQL et vide la file quand possible.
-    Démarrer ce thread une seule fois depuis main() après la création de l'application.
-    """
-    global db_pool, db_disabled, db_reconnect_thread_started, Jsonb
-    with db_reconnect_lock:
-        if db_reconnect_thread_started:
-            return
-        db_reconnect_thread_started = True
-
-    logger.info("Démarrage du reconnecteur PostgreSQL (intervalle %ss).", DB_RETRY_INTERVAL)
-    while True:
-        if db_pool is None:
-            # Tentative de créer le pool (utilise la logique de get_db_pool)
-            try:
-                PsycopgConnectionPool = importlib.import_module("psycopg_pool").ConnectionPool
-                PsycopgJsonb = importlib.import_module("psycopg.types.json").Jsonb
-                Jsonb = PsycopgJsonb
-
-                pool = PsycopgConnectionPool(
-                    os.getenv("DATABASE_URL"),
-                    min_size=1,
-                    max_size=int(os.getenv("DB_POOL_MAX_SIZE", "5")),
-                )
-                # test connexion
-                with pool.connection() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute("SELECT 1")
-                        _ = cur.fetchone()
-
-                db_pool = pool
-                db_disabled = False
-                logger.info("Reconnecté à PostgreSQL avec succès.")
-                # Vidage de la file
-                flush_write_queue()
-                # tenter initialisation et migration si besoin
-                try:
-                    # On remet le flag d'initialisation pour re-tenter initialisation propre
-                    global db_initialized
-                    db_initialized = False
-                    initialiser_base_de_donnees()
-                except Exception:
-                    logger.exception("Erreur lors de l'initialisation post-reconnexion.")
-            except Exception as exc:
-                logger.info("Tentative de reconnexion échouée: %s", exc)
-                db_pool = None
-                db_disabled = True
-        else:
-            # Si pool actif, s'assurer que la file est vide (au cas où)
-            if write_queue:
-                flush_write_queue()
-        time.sleep(DB_RETRY_INTERVAL)
-
-
 def ecrire_json(path, data):
-    """
-    Écriture persistante :
-    - Si PostgreSQL disponible : écrit en DB (commit effectué).
-    - Si PostgreSQL absent et ALLOW_JSON_FALLBACK=false : met en queue mémoire pour flush ultérieur.
-    - Si ALLOW_JSON_FALLBACK=true : revient au comportement fichier local (danger sur Railway).
-    """
-    if os.getenv("DATABASE_URL") and db_disabled and not ALLOW_JSON_FALLBACK:
-        # Queue l'écriture pour flush quand DB redeviendra dispo
-        with write_queue_lock:
-            write_queue.append((path, data))
-        with storage_lock:
-            storage_cache[path] = data
-        logger.warning("PostgreSQL indisponible -> écriture mise en file (%s). La donnée sera flushée ultérieurement.", path)
-        return
-
     if not initialiser_base_de_donnees():
         ecrire_json_fichier(path, data)
         return
@@ -642,6 +417,113 @@ def ecrire_json(path, data):
                     )
             conn.commit()
 
+# --- Journal des ventes (recharges & abonnements) et notifications de groupe ---
+
+def charger_journal_ventes():
+    journal = lire_json(SALES_LOG_KEY, [])
+    return journal if isinstance(journal, list) else []
+
+def sauvegarder_journal_ventes(journal):
+    # garder les dernières entrées pour éviter saturation
+    ecrire_json(SALES_LOG_KEY, journal[-10000:])
+
+def journaliser_recharge(code_client, nombre, admin_name):
+    journal = charger_journal_ventes()
+    journal.append(
+        {
+            "type": "recharge",
+            "date": datetime.datetime.now().isoformat(),
+            "client": code_client,
+            "amount": int(nombre),
+            "admin": admin_name,
+        }
+    )
+    sauvegarder_journal_ventes(journal)
+
+def journaliser_abonnement(code_client, admin_name, duree_jours=30):
+    journal = charger_journal_ventes()
+    journal.append(
+        {
+            "type": "abonnement",
+            "date": datetime.datetime.now().isoformat(),
+            "client": code_client,
+            "duration_days": int(duree_jours),
+            "admin": admin_name,
+        }
+    )
+    sauvegarder_journal_ventes(journal)
+
+async def _envoyer_notification_groupe(context: ContextTypes.DEFAULT_TYPE, texte: str):
+    """Envoi protégé vers LOG_GROUP_ID ; ne lève pas d'exception en cas d'échec."""
+    if not LOG_GROUP_ID:
+        return
+    try:
+        await context.bot.send_message(chat_id=LOG_GROUP_ID, text=texte, parse_mode=ParseMode.HTML)
+    except TelegramError:
+        logger.exception("Erreur lors de l'envoi du message au groupe LOG_GROUP_ID.")
+    except Exception:
+        logger.exception("Erreur inattendue lors de l'envoi du message au groupe LOG_GROUP_ID.")
+
+async def envoyer_rapport_journalier(context: ContextTypes.DEFAULT_TYPE):
+    if not LOG_GROUP_ID:
+        return
+
+    aujourd_hui = datetime.date.today()
+
+    # compter nouveaux clients à partir du security_log (événements 'connexion')
+    nouveaux_clients = 0
+    try:
+        journal_sec = charger_journal_securite()
+        for ev in journal_sec:
+            if ev.get("evenement") == "connexion":
+                try:
+                    dt = datetime.datetime.strptime(ev.get("date", ""), "%d/%m/%Y %H:%M")
+                    if dt.date() == aujourd_hui:
+                        nouveaux_clients += 1
+                except Exception:
+                    continue
+    except Exception:
+        logger.exception("Impossible de lire security_log pour le rapport quotidien.")
+
+    # analyser sales_log
+    recharges_count = 0
+    abonnements_count = 0
+    total_signaux_recharges = 0
+    try:
+        ventes = charger_journal_ventes()
+        for e in ventes:
+            try:
+                dt = datetime.datetime.fromisoformat(e.get("date"))
+                if dt.date() != aujourd_hui:
+                    continue
+            except Exception:
+                continue
+
+            if e.get("type") == "recharge":
+                recharges_count += 1
+                try:
+                    total_signaux_recharges += int(e.get("amount", 0))
+                except Exception:
+                    pass
+            elif e.get("type") == "abonnement":
+                abonnements_count += 1
+    except Exception:
+        logger.exception("Impossible de lire sales_log pour le rapport quotidien.")
+
+    texte = (
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "📊 <b>RAPPORT DE LA JOURNÉE</b>\n\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"👥 Nouveaux clients : {nouveaux_clients}\n\n"
+        f"💰 Recharges : {recharges_count}\n\n"
+        f"👑 Abonnements : {abonnements_count}\n\n"
+        f"🎟️ Total de signaux rechargés : {total_signaux_recharges}\n\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "📈 Activité générée automatiquement\n\n"
+        "━━━━━━━━━━━━━━━━━━━━━━"
+    )
+
+    await _envoyer_notification_groupe(context, texte)
 
 def get_admin_id():
     return lire_json(ADMIN_ID_FILE, {}).get("id")
@@ -1705,6 +1587,34 @@ async def appliquer_recharge_admin(context, admin_chat_id, code_cible, nombre, l
     except TelegramError:
         logger.exception("Impossible de notifier le client %s.", uid_cible)
 
+    # --- Journaliser et notifier le groupe de logs ---
+    try:
+        admin_chat = await context.bot.get_chat(admin_chat_id)
+        admin_name = getattr(admin_chat, "full_name", None) or getattr(admin_chat, "username", None) or str(admin_chat_id)
+    except Exception:
+        admin_name = str(admin_chat_id)
+
+    try:
+        journaliser_recharge(code_cible, nombre, admin_name)
+    except Exception:
+        logger.exception("Erreur lors de la journalisation de la recharge.")
+
+    notif = (
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "💰 <b>NOUVELLE RECHARGE</b>\n\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "👤 Client\n"
+        f"{echapper_html_texte(code_cible)}\n\n"
+        "📦 Recharge\n"
+        f"{int(nombre)} signaux\n\n"
+        "🕒 Heure\n"
+        f"{echapper_html_texte(datetime.datetime.now().strftime('%H:%M'))}\n\n"
+        "👨‍💼 Effectuée par\n"
+        f"{echapper_html_texte(admin_name)}\n\n"
+        "━━━━━━━━━━━━━━━━━━━━━━"
+    )
+    await _envoyer_notification_groupe(context, notif)
+
 
 async def appliquer_abonnement_admin(context, admin_chat_id, code_cible, limite_jour=None):
     data = migrer_si_besoin(charger_users())
@@ -1763,6 +1673,34 @@ async def appliquer_abonnement_admin(context, admin_chat_id, code_cible, limite_
         )
     except TelegramError:
         logger.exception("Impossible de notifier le client %s.", uid_cible)
+
+    # --- Journaliser et notifier le groupe de logs ---
+    try:
+        admin_chat = await context.bot.get_chat(admin_chat_id)
+        admin_name = getattr(admin_chat, "full_name", None) or getattr(admin_chat, "username", None) or str(admin_chat_id)
+    except Exception:
+        admin_name = str(admin_chat_id)
+
+    try:
+        journaliser_abonnement(code_cible, admin_name, duree_jours=30)
+    except Exception:
+        logger.exception("Erreur lors de la journalisation de l'abonnement.")
+
+    notif = (
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "👑 <b>NOUVEL ABONNEMENT</b>\n\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "👤 Client\n"
+        f"{echapper_html_texte(code_cible)}\n\n"
+        "📅 Durée\n"
+        "30 jours\n\n"
+        "🕒 Heure\n"
+        f"{echapper_html_texte(datetime.datetime.now().strftime('%H:%M'))}\n\n"
+        "👨‍💼 Activé par\n"
+        f"{echapper_html_texte(admin_name)}\n\n"
+        "━━━━━━━━━━━━━━━━━━━━━━"
+    )
+    await _envoyer_notification_groupe(context, notif)
 
 
 @handler_securise
@@ -1828,6 +1766,33 @@ async def recharger(update: Update, context: ContextTypes.DEFAULT_TYPE):
     }
     await demander_limite_journaliere(update, code_cible, "recharge", nombre=nombre)
     return
+
+    user_cible["restants"] = nombre
+    user_cible["vip_signals"] = nombre
+    user_cible["illimite"] = False
+    user_cible.pop("vip_debut", None)
+    user_cible.pop("vip_fin", None)
+    sauvegarder_users(data)
+
+    await update.message.reply_text(
+        f"✅ Client <code>{echapper_html_texte(code_cible)}</code> rechargé avec <b>{nombre}</b> signal{'s' if nombre > 1 else ''} VIP.\n"
+        f"👑 Il lui reste maintenant <b>{nombre}</b> signaux VIP.",
+        parse_mode=ParseMode.HTML,
+    )
+
+    try:
+        await context.bot.send_message(
+            chat_id=int(uid_cible),
+            text=(
+                "🎉 Bonne nouvelle !\n\n"
+                "Tes signaux VIP ont été rechargés par l'administrateur.\n"
+                f"👑 Il vous reste <b>{nombre}</b> signaux VIP.\n\n"
+                "Appuie sur /start pour continuer."
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError:
+        logger.exception("Impossible de notifier le client %s.", uid_cible)
 
 
 @handler_securise
@@ -1946,6 +1911,44 @@ async def abonnement_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await demander_limite_journaliere(update, code_cible, "abonnement")
     return
 
+    maintenant = datetime.datetime.now()
+    fin = maintenant + datetime.timedelta(days=30)
+    user_cible = data[uid_cible]
+    normaliser_signaux_gratuits(user_cible)
+    user_cible["vip"] = True
+    user_cible["illimite"] = True
+    user_cible["vip_debut"] = maintenant.timestamp()
+    user_cible["vip_fin"] = fin.timestamp()
+    user_cible["vip_signals"] = 0
+    user_cible["restants"] = None
+    sauvegarder_users(data)
+
+    await update.message.reply_text(
+        f"✅ Abonnement mensuel activé pour <code>{echapper_html_texte(code_cible)}</code> 👑\n\n"
+        "♾️ Signaux illimités activés immédiatement.\n\n"
+        f"📅 Début : <b>{maintenant.strftime('%d/%m/%Y')}</b>\n"
+        f"📆 Fin : <b>{fin.strftime('%d/%m/%Y')}</b>",
+        parse_mode=ParseMode.HTML,
+    )
+
+    try:
+        await context.bot.send_message(
+            chat_id=int(uid_cible),
+            text=(
+                "🎉 Ton abonnement <b>VIP</b> est activé ! 👑\n\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"📅 Début : <b>{maintenant.strftime('%d/%m/%Y')}</b>\n"
+                f"📆 Expire le : <b>{fin.strftime('%d/%m/%Y')}</b>\n"
+                "⏳ Durée : <b>30 jours</b>\n"
+                "♾️ Signaux illimités\n"
+                "━━━━━━━━━━━━━━━━━━\n\n"
+                "Tape /start pour voir ton abonnement."
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError:
+        logger.exception("Impossible de notifier le client %s.", uid_cible)
+
 
 @handler_securise
 async def desactiver_vip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2023,7 +2026,6 @@ async def desabonner_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(
             chat_id=int(uid_cible),
             text=(
-
                 "⚠️ Ton abonnement mensuel VIP a été désactivé.\n\n"
                 f"{statut}\n\n"
                 f"Pour renouveler, contacte l'admin : {admin_username_html()}"
@@ -2960,6 +2962,16 @@ def creer_application():
 
     if app.job_queue:
         app.job_queue.run_repeating(verifier_expirations, interval=86400, first=60)
+        # planifier le rapport quotidien à 23:59
+        def secondes_jusqua(hour, minute):
+            maintenant = datetime.datetime.now()
+            cible = datetime.datetime.combine(maintenant.date(), datetime.time(hour, minute))
+            if cible <= maintenant:
+                cible = cible + datetime.timedelta(days=1)
+            return (cible - maintenant).total_seconds()
+
+        premier_delai = int(secondes_jusqua(23, 59))
+        app.job_queue.run_repeating(envoyer_rapport_journalier, interval=86400, first=premier_delai)
     else:
         logger.warning("Job queue indisponible. Vérifie python-telegram-bot[job-queue] dans requirements.txt.")
 
@@ -2970,10 +2982,6 @@ def main():
     threading.Thread(target=lancer_serveur, daemon=True).start()
     app = creer_application()
     logger.info("Bot démarré.")
-
-    # Démarrer le reconnecteur PostgreSQL en arrière-plan (ne bloque pas le démarrage)
-    threading.Thread(target=start_db_reconnector, daemon=True).start()
-
     app.run_polling(
         poll_interval=1.0,
         timeout=30,
