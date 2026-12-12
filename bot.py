@@ -39,6 +39,9 @@ ANALYSE_MIN_SECONDS = 8
 ANALYSE_MAX_SECONDS = 15
 HISTORIQUE_LIMIT = 100
 OPPORTUNITE_REFUS_PROBABILITY = 0.12
+SAFE_DB_IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+POSTGRES_SCHEMA = os.getenv("BOT_DB_SCHEMA", "bot")
+BOT_STORAGE = os.getenv("BOT_STORAGE", "postgres").strip().lower()
 
 # --- Nouvelle configuration pour journal des ventes ---
 # mettre LOG_GROUP_ID via env, ex: -1001234567890
@@ -64,8 +67,6 @@ storage_lock = threading.RLock()
 storage_cache = {}
 db_pool = None
 db_initialized = False
-db_disabled = False
-db_warning_logged = False
 Jsonb = None
 analyses_lock = threading.Lock()
 analyses_en_cours = set()
@@ -109,13 +110,11 @@ def lire_json_fichier(path, default):
         try:
             with open(path, "r", encoding="utf-8") as f:
                 valeur = json.load(f)
-                storage_cache[path] = valeur
-                return valeur
         except (JSONDecodeError, OSError) as exc:
-            logger.exception("Impossible de lire %s. Valeur par défaut utilisée.", path, exc_info=exc)
+            logger.exception("Impossible de lire %s en mode JSON local.", path, exc_info=exc)
             valeur = copie_defaut(default)
-            storage_cache[path] = valeur
-            return valeur
+        storage_cache[path] = valeur
+        return valeur
 
 
 def ecrire_json_fichier(path, data):
@@ -123,59 +122,118 @@ def ecrire_json_fichier(path, data):
     os.makedirs(dossier, exist_ok=True)
     tmp_path = os.path.join(dossier, f".{os.path.basename(path)}.{os.getpid()}.tmp")
     with storage_lock:
-        storage_cache[path] = data
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
+        storage_cache[path] = data
 
 
-def avertir_stockage_json(message):
-    global db_warning_logged
-    if not db_warning_logged:
-        logger.warning("%s Utilisation du stockage JSON.", message)
-        db_warning_logged = True
+class PostgreSQLObligatoireError(RuntimeError):
+    pass
+
+
+def schema_postgres():
+    if not SAFE_DB_IDENTIFIER_RE.fullmatch(POSTGRES_SCHEMA or ""):
+        raise PostgreSQLObligatoireError("Nom de schéma PostgreSQL invalide.")
+    return POSTGRES_SCHEMA
 
 
 def get_db_pool():
-    global db_pool, db_disabled, Jsonb
-    if db_disabled:
-        return None
+    global db_pool, Jsonb
+    if BOT_STORAGE != "postgres":
+        raise PostgreSQLObligatoireError("Le pool PostgreSQL est désactivé en mode JSON local.")
     if db_pool is None:
         database_url = os.getenv("DATABASE_URL")
         if not database_url:
-            avertir_stockage_json("DATABASE_URL absente.")
-            db_disabled = True
-            return None
+            logger.error("PostgreSQL est obligatoire : DATABASE_URL est absente.")
+            raise PostgreSQLObligatoireError("DATABASE_URL est obligatoire pour démarrer le bot.")
         try:
+            PsycopgConnect = importlib.import_module("psycopg").connect
             PsycopgConnectionPool = importlib.import_module("psycopg_pool").ConnectionPool
             PsycopgJsonb = importlib.import_module("psycopg.types.json").Jsonb
             Jsonb = PsycopgJsonb
-            db_pool = PsycopgConnectionPool(database_url, min_size=1, max_size=int(os.getenv("DB_POOL_MAX_SIZE", "5")))
+            schema = schema_postgres()
+            connect_timeout = int(os.getenv("DB_CONNECT_TIMEOUT", "10"))
+            with PsycopgConnect(
+                database_url,
+                options=f"-c search_path={schema}",
+                connect_timeout=connect_timeout,
+            ) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                    cur.fetchone()
+
+            db_pool = PsycopgConnectionPool(
+                database_url,
+                min_size=1,
+                max_size=int(os.getenv("DB_POOL_MAX_SIZE", "5")),
+                kwargs={"options": f"-c search_path={schema}", "connect_timeout": connect_timeout},
+            )
+            logger.info("PostgreSQL connection: OK (schema=%s)", schema)
+        except PostgreSQLObligatoireError:
+            raise
         except Exception as exc:
-            logger.warning("PostgreSQL indisponible (%s). Utilisation du stockage JSON.", exc)
-            db_disabled = True
-            return None
+            logger.exception("PostgreSQL indisponible ou configuration incorrecte.")
+            if db_pool is not None:
+                try:
+                    db_pool.close()
+                except Exception:
+                    logger.exception("Impossible de fermer le pool PostgreSQL après échec.")
+                db_pool = None
+            raise PostgreSQLObligatoireError("PostgreSQL est obligatoire et indisponible.") from exc
     return db_pool
 
 
+def verifier_schema_postgres(cur):
+    tables_attendues = {
+        "users": {"user_key", "telegram_id", "username", "code_client", "data", "updated_at"},
+        "statistiques": {"key", "data", "updated_at"},
+        "administrateurs": {"key", "data", "updated_at"},
+    }
+    for table, colonnes_attendues in tables_attendues.items():
+        cur.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = %s
+            """,
+            (table,),
+        )
+        colonnes = {ligne[0] for ligne in cur.fetchall()}
+        manquantes = colonnes_attendues - colonnes
+        if manquantes:
+            raise PostgreSQLObligatoireError(
+                f"Schéma PostgreSQL incorrect : table {table}, colonnes manquantes : "
+                f"{', '.join(sorted(manquantes))}."
+            )
+
+    for table in tables_attendues:
+        cur.execute(f'SELECT COUNT(*) FROM "{table}"')
+        cur.fetchone()
+
+
 def initialiser_base_de_donnees():
-    global db_initialized, db_disabled
+    global db_initialized
+    if BOT_STORAGE == "json":
+        return False
+    if BOT_STORAGE != "postgres":
+        raise PostgreSQLObligatoireError("BOT_STORAGE doit être 'postgres' ou 'json'.")
     if db_initialized:
-        return not db_disabled
+        return True
 
     with storage_lock:
         if db_initialized:
-            return not db_disabled
-
+            return True
         pool = get_db_pool()
-        if pool is None:
-            db_initialized = True
-            return False
         try:
             with pool.connection() as conn:
                 with conn.cursor() as cur:
+                    schema = schema_postgres()
+                    cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+                    cur.execute(f'SET search_path TO "{schema}"')
                     cur.execute(
                         """
                         CREATE TABLE IF NOT EXISTS users (
@@ -208,16 +266,62 @@ def initialiser_base_de_donnees():
                     )
                     cur.execute("CREATE INDEX IF NOT EXISTS idx_users_telegram_id ON users (telegram_id)")
                     cur.execute("CREATE INDEX IF NOT EXISTS idx_users_code_client ON users (code_client)")
+                    verifier_schema_postgres(cur)
                 conn.commit()
 
+            importer_tables_publiques_si_presentes()
             migrer_json_vers_postgres_si_vide()
         except Exception as exc:
-            logger.warning("Connexion PostgreSQL impossible (%s). Utilisation du stockage JSON.", exc)
-            db_disabled = True
-            db_initialized = True
-            return False
+            logger.exception("Échec de l'initialisation PostgreSQL.")
+            raise PostgreSQLObligatoireError("PostgreSQL indisponible ou schéma incorrect.") from exc
         db_initialized = True
+        logger.info("Schéma PostgreSQL initialisé.")
         return True
+
+
+def importer_tables_publiques_si_presentes():
+    pool = get_db_pool()
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM users")
+            if cur.fetchone()[0] == 0:
+                cur.execute("SELECT to_regclass('public.users')")
+                if cur.fetchone()[0] is not None:
+                    cur.execute(
+                        """
+                        INSERT INTO users (user_key, telegram_id, username, code_client, data, updated_at)
+                        SELECT user_key, telegram_id, username, code_client, data, updated_at
+                        FROM public.users
+                        ON CONFLICT (user_key) DO NOTHING
+                        """
+                    )
+
+            cur.execute("SELECT COUNT(*) FROM administrateurs")
+            if cur.fetchone()[0] == 0:
+                cur.execute("SELECT to_regclass('public.administrateurs')")
+                if cur.fetchone()[0] is not None:
+                    cur.execute(
+                        """
+                        INSERT INTO administrateurs (key, data, updated_at)
+                        SELECT key, data, updated_at
+                        FROM public.administrateurs
+                        ON CONFLICT (key) DO NOTHING
+                        """
+                    )
+
+            cur.execute("SELECT COUNT(*) FROM statistiques")
+            if cur.fetchone()[0] == 0:
+                cur.execute("SELECT to_regclass('public.statistiques')")
+                if cur.fetchone()[0] is not None:
+                    cur.execute(
+                        """
+                        INSERT INTO statistiques (key, data, updated_at)
+                        SELECT key, data, updated_at
+                        FROM public.statistiques
+                        ON CONFLICT (key) DO NOTHING
+                        """
+                    )
+        conn.commit()
 
 
 def migrer_json_vers_postgres_si_vide():
@@ -335,8 +439,9 @@ def sauvegarder_users_postgres(cur, data, supprimer_absents=True):
 
 
 def lire_json(path, default):
-    if not initialiser_base_de_donnees():
+    if BOT_STORAGE == "json":
         return lire_json_fichier(path, default)
+    initialiser_base_de_donnees()
     with storage_lock:
         if path in storage_cache:
             return storage_cache[path]
@@ -369,9 +474,10 @@ def lire_json(path, default):
 
 
 def ecrire_json(path, data):
-    if not initialiser_base_de_donnees():
+    if BOT_STORAGE == "json":
         ecrire_json_fichier(path, data)
         return
+    initialiser_base_de_donnees()
     with storage_lock:
         storage_cache[path] = data
         pool = get_db_pool()
@@ -533,6 +639,19 @@ def sauvegarder_admin_id(user_id):
     ecrire_json(ADMIN_ID_FILE, {"id": user_id})
 
 
+def est_admin_user(user):
+    if not user:
+        return False
+    admin_id = get_admin_id()
+    if admin_id:
+        try:
+            return int(user.id) == int(admin_id)
+        except (AttributeError, TypeError, ValueError):
+            return False
+    username = (getattr(user, "username", None) or "").lstrip("@")
+    return bool(username) and username == ADMIN_USERNAME
+
+
 def charger_users():
     return lire_json(DATA_FILE, {})
 
@@ -576,6 +695,73 @@ def telegram_id_enregistre(user):
         return None
 
 
+def client_archive(user):
+    return bool(isinstance(user, dict) and user.get("deleted"))
+
+
+def chat_id_client(uid, user):
+    telegram_id = user.get("telegram_id") if isinstance(user, dict) else None
+    if telegram_id:
+        try:
+            return int(telegram_id)
+        except (TypeError, ValueError):
+            pass
+    if str(uid).isdigit():
+        return int(uid)
+    return None
+
+
+def creer_client_dans_data(data):
+    code = generer_code_unique(data)
+    maintenant = datetime.datetime.now().isoformat()
+    data[code] = {
+        "restants": SIGNAUX_DEFAUT,
+        "vip": False,
+        "code": code,
+        "telegram_id": None,
+        "banned": False,
+        "gratuits_deja_donnes": True,
+        "signaux_gratuits_restants": SIGNAUX_DEFAUT,
+        "vip_signals": 0,
+        "illimite": False,
+        "historique_signaux": [],
+        "messages": [],
+        "created_at": maintenant,
+        "first_connection": None,
+        "invitation_used": False,
+    }
+    return code, maintenant
+
+
+def lien_invitation_client(context, code):
+    bot_username = getattr(context.bot, "username", None)
+    if not bot_username:
+        return None
+    return f"https://t.me/{bot_username}?start={code}"
+
+
+def texte_client_cree(code, created_at, lien=None):
+    date_txt = datetime.datetime.fromisoformat(created_at).strftime("%d/%m/%Y")
+    texte = (
+        "✅ <b>CLIENT CRÉÉ</b>\n\n"
+        f"Code :\n<code>{echapper_html_texte(code)}</code>\n\n"
+        "Statut :\nNouveau client\n\n"
+        f"Date :\n<b>{echapper_html_texte(date_txt)}</b>"
+    )
+    if lien:
+        texte += f"\n\n🔗 Lien d'invitation :\n{echapper_html_texte(lien)}"
+    return texte
+
+
+def bouton_confirmation_suppression_client(code):
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🗑️ Supprimer", callback_data=f"deleteclient_confirm_{code}")],
+            [InlineKeyboardButton("❌ Annuler", callback_data="deleteclient_cancel")],
+        ]
+    )
+
+
 def associer_ou_creer_user(user_id, code_cible=None):
     data = migrer_si_besoin(charger_users())
     uid = str(user_id)
@@ -583,50 +769,42 @@ def associer_ou_creer_user(user_id, code_cible=None):
 
     if code_cible:
         uid_code = trouver_uid_par_code(data, code_cible)
-        if uid_code is not None and uid_code != uid:
-            user_code = data[uid_code]
-            ancien_telegram_id = telegram_id_enregistre(user_code)
-            if ancien_telegram_id and ancien_telegram_id != user_id:
-                journaliser_securite("tentative_connexion", code_cible, user_id, ancien_telegram_id)
-                return data, uid_code, "device_locked", ancien_telegram_id
-
-            user_code["telegram_id"] = user_id
-            data[uid] = user_code
+        if uid_code is None:
+            return data, uid, "invalid_code", None
+        user = data[uid_code]
+        if client_archive(user):
+            return data, uid_code, "deleted", None
+        ancien_telegram_id = telegram_id_enregistre(user)
+        if ancien_telegram_id and ancien_telegram_id != user_id:
+            journaliser_securite("tentative_connexion", code_cible, user_id, ancien_telegram_id)
+            return data, uid_code, "device_locked", ancien_telegram_id
+        if user.get("banned", False):
+            return data, uid_code, "banned", None
+        user["telegram_id"] = user_id
+        user["first_connection"] = user.get("first_connection") or datetime.datetime.now().isoformat()
+        user["invitation_used"] = True
+        if uid_code != uid:
+            data[uid] = user
             del data[uid_code]
-            sauvegarder_users(data)
-            journaliser_securite("connexion", user_code.get("code", code_cible), user_id)
-            return data, uid, "ok", None
-
-    if uid not in data:
-        data[uid] = {
-            "restants": SIGNAUX_DEFAUT,
-            "vip": False,
-            "code": generer_code_unique(data),
-            "telegram_id": user_id,
-            "banned": False,
-            "gratuits_deja_donnes": True,
-            "signaux_gratuits_restants": SIGNAUX_DEFAUT,
-            "vip_signals": 0,
-            "illimite": False,
-            "historique_signaux": [],
-        }
         sauvegarder_users(data)
-        journaliser_securite("connexion", data[uid].get("code"), user_id)
+        journaliser_securite("connexion", user.get("code", code_cible), user_id)
         return data, uid, "ok", None
 
+    if uid not in data:
+        return data, uid, "no_account", None
+
     user = data[uid]
+    if client_archive(user):
+        return data, uid, "deleted", None
     ancien_telegram_id = telegram_id_enregistre(user)
     if ancien_telegram_id and ancien_telegram_id != user_id:
         journaliser_securite("tentative_connexion", user.get("code", "?"), user_id, ancien_telegram_id)
         return data, uid, "device_locked", ancien_telegram_id
-
+    if user.get("banned", False):
+        return data, uid, "banned", None
     if ancien_telegram_id is None:
         user["telegram_id"] = user_id
         sauvegarder_users(data)
-
-    if user.get("banned", False):
-        return data, uid, "banned", None
-
     return data, uid, "ok", None
 
 
@@ -875,9 +1053,8 @@ def trouver_uid_par_code(data, code_cible):
 
 
 def get_ou_creer_user(user_id, code_cible=None):
-    data, uid, statut, _ = associer_ou_creer_user(user_id, code_cible=code_cible)
-    if statut != "ok":
-        return data, uid
+    data = migrer_si_besoin(charger_users())
+    uid = str(user_id)
     return data, uid
 
 
@@ -1350,8 +1527,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 
 def est_admin(update: Update):
-    username = update.effective_user.username if update.effective_user else None
-    return username == ADMIN_USERNAME
+    return est_admin_user(update.effective_user)
 
 
 async def refuser_non_admin(update: Update):
@@ -1392,43 +1568,105 @@ async def notifier_tentative_connexion(context: ContextTypes.DEFAULT_TYPE, code,
 
 
 async def controler_acces_client(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_user or est_admin(update):
-        return True
-
     code_start = None
     if update.effective_message and update.effective_message.text:
         morceaux = update.effective_message.text.split()
         if morceaux and morceaux[0].split("@")[0].lower() == "/start" and len(morceaux) > 1:
             code_start = morceaux[1].upper()
 
-    user_id = update.effective_user.id
-    data, uid, statut, ancien_telegram_id = associer_ou_creer_user(user_id, code_cible=code_start)
-    user = data.get(uid, {}) if uid else {}
+    utilisateur = update.effective_user
+    if not utilisateur:
+        return True
+    user_id = utilisateur.id
 
+    if code_start:
+        data, uid, statut, ancien_telegram_id = associer_ou_creer_user(user_id, code_cible=code_start)
+        if statut == "invalid_code":
+            await envoyer_message_acces(
+                update,
+                "❌ L'invitation fournie est invalide.\n\nVeuillez contacter l'administrateur.",
+            )
+            return False
+        if statut == "device_locked":
+            await envoyer_message_acces(
+                update,
+                "❌ Ce lien d'invitation est déjà utilisé.\n\nVeuillez contacter l'administrateur.",
+            )
+            await notifier_tentative_connexion(context, code_start, ancien_telegram_id, user_id)
+            return False
+        if statut == "deleted":
+            await envoyer_message_acces(
+                update,
+                "🚫 Votre compte client est archivé.\n\nVeuillez contacter l'administrateur.",
+            )
+            return False
+        if statut == "banned":
+            await envoyer_message_acces(
+                update,
+                "🚫 Votre accès a été suspendu.\n\nVeuillez contacter l'administrateur.",
+            )
+            return False
+        if statut == "ok":
+            return True
+        await envoyer_message_acces(update, "❌ Accès refusé. Veuillez contacter l'administrateur.")
+        return False
+
+    if est_admin(update):
+        return True
+
+    data, uid, statut, ancien_telegram_id = associer_ou_creer_user(user_id)
+    user = data.get(uid, {}) if uid else {}
     if statut == "device_locked":
-        code = user.get("code", code_start or "?")
         await envoyer_message_acces(
             update,
             "❌ Ce compte est déjà associé à un autre compte Telegram.\n\n"
             "Si vous avez changé de téléphone ou créé un nouveau compte Telegram, contactez l'administrateur.",
         )
-        await notifier_tentative_connexion(context, code, ancien_telegram_id, user_id)
+        await notifier_tentative_connexion(context, user.get("code", "?"), ancien_telegram_id, user_id)
         return False
-
-    if statut == "banned" or user.get("banned", False):
+    if statut == "deleted":
+        await envoyer_message_acces(
+            update,
+            "🚫 Votre compte client est archivé.\n\nVeuillez contacter l'administrateur.",
+        )
+        return False
+    if statut == "banned":
         await envoyer_message_acces(
             update,
             "🚫 Votre accès a été suspendu.\n\nVeuillez contacter l'administrateur.",
         )
         return False
+    if statut == "no_account":
+        await envoyer_message_acces(
+            update,
+            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            "🔒 ACCÈS PRIVÉ\n\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            "Ce bot est réservé aux clients autorisés.\n\n"
+            "Veuillez contacter l'administrateur afin d'obtenir votre invitation.\n\n"
+            "━━━━━━━━━━━━━━━━━━━━━━",
+        )
+        return False
 
-    return True
+    return statut == "ok"
 
 
 @handler_securise
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     data, uid = get_ou_creer_user(user_id)
+    if uid not in data:
+        if est_admin(update):
+            await update.message.reply_text(
+                "🔐 Accès administrateur activé.\nUtilisez /admin pour afficher les commandes.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await update.message.reply_text(
+            "❌ Accès introuvable. Veuillez contacter l'administrateur.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
     user = data[uid]
     expire = appliquer_expiration_si_necessaire(user)
     normaliser_signaux_restants(user)
@@ -1704,6 +1942,132 @@ async def appliquer_abonnement_admin(context, admin_chat_id, code_cible, limite_
 
 
 @handler_securise
+async def createclient_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not est_admin(update):
+        await refuser_non_admin(update)
+        return
+
+    sauvegarder_admin_id(update.effective_user.id)
+    data = migrer_si_besoin(charger_users())
+    code, maintenant = creer_client_dans_data(data)
+    sauvegarder_users(data)
+    await update.message.reply_text(
+        texte_client_cree(code, maintenant, lien=lien_invitation_client(context, code)),
+        parse_mode=ParseMode.HTML,
+    )
+    logger.info("Nouveau client créé : code=%s par uid=%s", code, update.effective_user.id)
+
+
+@handler_securise
+async def deleteclient_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not est_admin(update):
+        await refuser_non_admin(update)
+        return
+
+    sauvegarder_admin_id(update.effective_user.id)
+    if not context.args:
+        await update.message.reply_text(
+            "Usage : <code>/deleteclient CODE</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    code_cible = context.args[0].upper()
+    data = migrer_si_besoin(charger_users())
+    if trouver_uid_par_code(data, code_cible) is None:
+        await update.message.reply_text(
+            f"❌ Aucun client trouvé avec le code <code>{echapper_html_texte(code_cible)}</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    await update.message.reply_text(
+        "⚠️ <b>SUPPRESSION CLIENT</b>\n\n"
+        f"Client : <code>{echapper_html_texte(code_cible)}</code>\n\n"
+        "Cette action supprime ses données et révoque son accès.\n\nConfirmer ?",
+        parse_mode=ParseMode.HTML,
+        reply_markup=bouton_confirmation_suppression_client(code_cible),
+    )
+
+
+@handler_securise
+async def restoreclient_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not est_admin(update):
+        await refuser_non_admin(update)
+        return
+
+    sauvegarder_admin_id(update.effective_user.id)
+    if not context.args:
+        await update.message.reply_text(
+            "Usage : <code>/restoreclient CODE</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    code_cible = context.args[0].upper()
+    data = migrer_si_besoin(charger_users())
+    uid_cible = trouver_uid_par_code(data, code_cible)
+    if uid_cible is None:
+        await update.message.reply_text(
+            f"❌ Aucun client trouvé avec le code <code>{echapper_html_texte(code_cible)}</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    user = data[uid_cible]
+    if not client_archive(user):
+        await update.message.reply_text(
+            f"ℹ️ Le client <code>{echapper_html_texte(code_cible)}</code> n'est pas archivé.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    user["deleted"] = False
+    user.pop("deleted_at", None)
+    user.pop("deleted_by", None)
+    sauvegarder_users(data)
+    await update.message.reply_text("♻️ Client restauré. Ses données et son accès sont conservés.", parse_mode=ParseMode.HTML)
+
+
+@handler_securise
+async def deleteclient_confirmation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not est_admin(update):
+        await refuser_non_admin(update)
+        return
+
+    query = update.callback_query
+    await query.answer()
+    if query.data == "deleteclient_cancel":
+        await query.edit_message_text("Suppression annulée. Aucune donnée modifiée.", parse_mode=ParseMode.HTML)
+        return
+
+    match = re.fullmatch(r"deleteclient_confirm_([A-Z0-9]+)", query.data or "")
+    if not match:
+        await query.edit_message_text("Confirmation invalide.", parse_mode=ParseMode.HTML)
+        return
+    code_cible = match.group(1)
+    data = migrer_si_besoin(charger_users())
+    uids_a_supprimer = [
+        uid for uid, user in data.items()
+        if isinstance(user, dict) and str(user.get("code", "")).upper() == code_cible
+    ]
+    if not uids_a_supprimer:
+        await query.edit_message_text(
+            f"❌ Aucun client trouvé avec le code <code>{echapper_html_texte(code_cible)}</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    for uid in uids_a_supprimer:
+        data.pop(uid, None)
+    sauvegarder_users(data)
+    await query.edit_message_text(
+        "🗑️ <b>CLIENT SUPPRIMÉ</b>\n\n"
+        f"Code : <code>{echapper_html_texte(code_cible)}</code>\n"
+        f"Entrées supprimées : <b>{len(uids_a_supprimer)}</b>\n\n"
+        "Créez un nouveau client avec /createclient pour lui donner un nouvel accès.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@handler_securise
 async def recharger(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not est_admin(update):
         await refuser_non_admin(update)
@@ -1809,7 +2173,7 @@ async def clients(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     lignes = ["👥 <b>Liste des clients :</b>\n"]
     for user in data.values():
-        if not isinstance(user, dict):
+        if not isinstance(user, dict) or client_archive(user):
             continue
 
         normaliser_signaux_restants(user)
@@ -2370,11 +2734,14 @@ async def broadcast_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     echecs = 0
 
     for uid, user in data.items():
-        if not isinstance(user, dict) or user.get("banned", False):
+        if not isinstance(user, dict) or user.get("banned", False) or client_archive(user):
             continue
         try:
+            chat_id = chat_id_client(uid, user)
+            if not chat_id:
+                raise ValueError("Aucun Telegram ID client")
             await context.bot.send_message(
-                chat_id=int(user.get("telegram_id") or uid),
+                chat_id=chat_id,
                 text=update.message.text,
             )
             envoyes += 1
@@ -2401,7 +2768,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     sauvegarder_admin_id(update.effective_user.id)
     data = migrer_si_besoin(charger_users())
-    utilisateurs = [u for u in data.values() if isinstance(u, dict)]
+    utilisateurs = [u for u in data.values() if isinstance(u, dict) and not client_archive(u)]
     total = len(utilisateurs)
     abonnements = sum(1 for u in utilisateurs if abonnement_actif(u))
     vip_classiques = sum(1 for u in utilisateurs if u.get("vip") and not abonnement_actif(u))
@@ -2455,6 +2822,9 @@ async def admin_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<code>/addsignal CODE NOMBRE</code> — Ajoute des signaux au solde\n"
         "<code>/reset CODE</code> — Réinitialise complètement un client\n"
         "<code>/broadcast</code> — Diffuse un message à tous les utilisateurs\n"
+        "<code>/createclient</code> — Crée un client et génère son invitation privée\n"
+        "<code>/deleteclient CODE</code> — Supprime un client après confirmation\n"
+        "<code>/restoreclient CODE</code> — Restaure un ancien client archivé\n"
         "<code>/admin</code> — Affiche ce menu",
         parse_mode=ParseMode.HTML,
     )
@@ -2859,7 +3229,7 @@ async def verifier_expirations(context: ContextTypes.DEFAULT_TYPE):
     expires = []
 
     for uid, user in data.items():
-        if not isinstance(user, dict):
+        if not isinstance(user, dict) or client_archive(user):
             continue
         if abonnement_expire(user, maintenant=maintenant):
             code = user.get("code", "?")
@@ -2873,7 +3243,7 @@ async def verifier_expirations(context: ContextTypes.DEFAULT_TYPE):
     for uid, code, date_fin, message_client in expires:
         try:
             await context.bot.send_message(
-                chat_id=int(uid),
+                chat_id=chat_id_client(uid, data.get(uid, {})),
                 text=message_client,
                 parse_mode=ParseMode.HTML,
             )
@@ -2941,10 +3311,15 @@ def creer_application():
     app.add_handler(CommandHandler("reset", reset_cmd))
     app.add_handler(CommandHandler("broadcast", broadcast_cmd))
     app.add_handler(CommandHandler("admin", admin_help))
+    app.add_handler(CommandHandler("createclient", createclient_cmd))
+    app.add_handler(CommandHandler("deleteclient", deleteclient_cmd))
+    app.add_handler(CommandHandler("delecteclient", deleteclient_cmd))
+    app.add_handler(CommandHandler("restoreclient", restoreclient_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, broadcast_message))
     
     # Handlers de callback - Menu principal
     app.add_handler(CallbackQueryHandler(choix_limite_journaliere_callback, pattern="^daily_limit_(yes|no)$"))
+    app.add_handler(CallbackQueryHandler(deleteclient_confirmation_callback, pattern="^deleteclient_(confirm_[A-Z0-9]+|cancel)$"))
     app.add_handler(CallbackQueryHandler(bouton_callback, pattern="^signal$"))
     app.add_handler(CallbackQueryHandler(compte_menu_callback, pattern="^compte_menu$"))
     app.add_handler(CallbackQueryHandler(vip_menu_callback, pattern="^vip_menu$"))
@@ -2979,16 +3354,24 @@ def creer_application():
 
 
 def main():
-    threading.Thread(target=lancer_serveur, daemon=True).start()
-    app = creer_application()
-    logger.info("Bot démarré.")
-    app.run_polling(
-        poll_interval=1.0,
-        timeout=30,
-        bootstrap_retries=-1,
-        drop_pending_updates=True,
-        allowed_updates=Update.ALL_TYPES,
-    )
+    try:
+        if BOT_STORAGE == "json":
+            logger.warning("Mode de test local JSON activé; ne pas utiliser en production.")
+        else:
+            initialiser_base_de_donnees()
+        threading.Thread(target=lancer_serveur, daemon=True).start()
+        app = creer_application()
+        logger.info("Bot démarré.")
+        app.run_polling(
+            poll_interval=1.0,
+            timeout=30,
+            bootstrap_retries=-1,
+            drop_pending_updates=True,
+            allowed_updates=Update.ALL_TYPES,
+        )
+    except PostgreSQLObligatoireError:
+        logger.error("Bot arrêté : PostgreSQL est obligatoire.")
+        raise
 
 
 if __name__ == "__main__":
